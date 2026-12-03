@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Run against a fresh disposable PostgreSQL cluster over a private Unix socket.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+cluster=$(mktemp -d)
+trap 'pg_ctl -D "$cluster/data" -m immediate stop >/dev/null 2>&1 || true; rm -rf "$cluster"' EXIT
+initdb -D "$cluster/data" -A trust -U postgres --no-locale >/dev/null
+pg_ctl -D "$cluster/data" -l "$cluster/postgres.log" \
+  -o "-c listen_addresses='' -k '$cluster'" -w start >/dev/null
+db=(psql -X -qAt -v ON_ERROR_STOP=1 -h "$cluster" -U postgres -d postgres)
+"${db[@]}" -c 'create role anon; create role authenticated; create role service_role bypassrls;'
+for migration in supabase/migrations/*private_support*.sql; do
+  "${db[@]}" -f "$migration"
+done
+"${db[@]}" <<'SQL'
+insert into private.private_support_checkout_drafts (
+  opaque_reference, client_request_id, payload_hash, booking_data, package_key, package_name,
+  session_count, total_amount_cents, stripe_price_id, stripe_checkout_session_id, status,
+  created_at, expires_at, reconciliation_expires_at
+)
+select md5('draft' || n)::uuid, gen_random_uuid(), repeat('a', 64),
+       '{"purchaser":{"firstName":"Synthetic","lastName":"Tester","email":"test@example.invalid","phone":"0400000000"},"booking":{}}',
+       '15-sessions', '15 Sessions', 15, 75000, 'price_Synthetic', (case when n = 6 then 'cs_live_Synthetic' else 'cs_test_Synthetic' end) || n,
+       'expired', now() - interval '40 days', now() - interval '38 days', now() - interval '10 days'
+from generate_series(1, 6) as n;
+
+create function public.test_reconcile(n integer, intent text, state text default 'paid',
+  amount integer default 75000, live boolean default false, price text default 'price_Synthetic')
+returns text language sql security invoker as $$
+  select public.reconcile_private_support_checkout(
+    md5('draft' || n)::uuid, 'cs_test_Synthetic' || n, intent,
+    price, amount, 'AUD', live, state
+  );
+$$;
+SQL
+
+assert_result() {
+  local actual
+  actual=$("${db[@]}" -c "$1")
+  if [[ "$actual" != "$2" ]]; then
+    echo "Expected $2, received $actual for $1" >&2
+    exit 1
+  fi
+}
+
+assert_result "set role service_role; select public.cleanup_private_support_checkout_drafts()" 0
+assert_result "set role service_role; select test_reconcile(1, 'pi_Synthetic1', 'paid', 50000)" mismatch
+assert_result "set role service_role; select test_reconcile(1, 'pi_Synthetic1', 'paid', 75000, true)" mismatch
+assert_result "set role service_role; select test_reconcile(1, 'pi_Synthetic1', 'paid', 75000, false, 'price_Other')" mismatch
+assert_result "set role service_role; select test_reconcile(99, 'pi_Missing')" missing
+assert_result "set role service_role; select test_reconcile(2, null, 'expired')" closed
+assert_result "set role service_role; select test_reconcile(3, null, 'failed')" closed
+assert_result "select count(*) from public.private_support_purchases" 0
+assert_result "select has_function_privilege('anon', 'public.reconcile_private_support_checkout(uuid,text,text,text,integer,text,boolean,text)', 'execute')" f
+assert_result "select has_function_privilege('authenticated', 'public.reconcile_private_support_checkout(uuid,text,text,text,integer,text,boolean,text)', 'execute')" f
+
+# Hold the row lock after completing the draft while a second connection
+# reconciles the same payment. A later terminal event must also be harmless.
+"${db[@]}" >"$cluster/first" <<'SQL' &
+begin;
+set role service_role;
+select test_reconcile(1, 'pi_Synthetic1');
+select pg_sleep(1);
+commit;
+SQL
+first_pid=$!
+"${db[@]}" >"$cluster/second" <<'SQL'
+begin;
+set role service_role;
+select test_reconcile(1, 'pi_Synthetic1');
+select pg_sleep(1);
+commit;
+SQL
+wait "$first_pid"
+outcomes=$(cat "$cluster/first" "$cluster/second" | sed '/^$/d' | sort)
+[[ "$outcomes" == $'completed\nduplicate' ]]
+assert_result "set role service_role; select test_reconcile(1, null, 'failed')" duplicate
+assert_result "set role service_role; select test_reconcile(4, 'pi_Synthetic1')" mismatch
+assert_result "select status from private.private_support_checkout_drafts where stripe_checkout_session_id = 'cs_test_Synthetic1'" completed
+assert_result "select count(*) from public.private_support_purchases where stripe_livemode is false and payment_status = 'paid' and session_count = 15" 1
+
+# Force the draft update to fail after purchase insertion. Both writes must roll back.
+"${db[@]}" <<'SQL'
+create function private.test_checkout_update_failure() returns trigger language plpgsql as $$
+begin
+  raise exception 'Synthetic draft update failure';
+end;
+$$;
+create trigger test_checkout_update_failure before update on private.private_support_checkout_drafts
+  for each row when (new.stripe_checkout_session_id = 'cs_test_Synthetic5')
+  execute function private.test_checkout_update_failure();
+SQL
+if "${db[@]}" -c "set role service_role; select test_reconcile(5, 'pi_Synthetic5')" >"$cluster/failure" 2>&1; then
+  echo "Expected a synthetic draft update failure" >&2
+  exit 1
+fi
+grep -q 'Synthetic draft update failure' "$cluster/failure"
+assert_result "select count(*) from public.private_support_purchases" 1
+assert_result "select status from private.private_support_checkout_drafts where stripe_checkout_session_id = 'cs_test_Synthetic5'" expired
+assert_result "set role service_role; select public.cleanup_private_support_checkout_drafts()" 1
+assert_result "set role service_role; select test_reconcile(1, 'pi_Synthetic1')" duplicate
+assert_result "select count(*) from private.private_support_checkout_drafts where status <> 'completed'" 5
+assert_result "set role service_role; select public.reconcile_private_support_checkout(
+  md5('draft6')::uuid, 'cs_live_Synthetic6', 'pi_Synthetic6', 'price_Synthetic',
+  75000, 'AUD', true, 'paid')" completed
+assert_result "select count(*) from public.private_support_purchases where payment_status = 'paid' and stripe_livemode is true" 1
+assert_result "select count(*) from public.private_support_purchases where payment_status = 'paid' and stripe_livemode is false" 1
+echo "Stripe webhook database tests passed"

@@ -53,15 +53,18 @@ The second migration creates `private.private_support_checkout_drafts`, enables 
 
 The original draft migration has already been applied. Apply the incremental migration `supabase/migrations/20261127010000_harden_private_support_checkout_drafts.sql` before deploying this function revision. It stores the exact Stripe request inputs and requested expiry used by the first attempt, replaces the claim RPC with `claim_private_support_checkout_draft_v2`, and introduces a separate 30-day reconciliation expiry.
 
-A draft stops being operational after 48 hours, but its private data and opaque Stripe association are retained for no more than 30 days for delayed webhook delivery or authorised manual replay. Cleanup removes rows only after that reconciliation deadline. This protects the future webhook from losing booking context when a payment event is delayed. The future webhook must create the durable purchase atomically and mark the draft completed; it must also be idempotent by Stripe event and Checkout Session identifiers. The 30-day period and the eventual purchase-retention policy require business/privacy approval.
+A draft stops being operational after 48 hours. The checkout-only migrations
+set a separate 30-day reconciliation deadline. Once the [payment webhook
+migration](private-support-stripe-webhook-deployment.md) is applied, age-based
+cleanup retains session-bound drafts whose purchase has yet to be recorded.
+The retention policy for these drafts and durable purchases requires
+business/privacy approval.
 
 After approval, schedule this statement hourly with Supabase Cron so cleanup does not depend on new traffic:
 
 ```sql
 select public.cleanup_private_support_checkout_drafts();
 ```
-
-The future payment webhook must use the opaque reference, verify the Stripe signature and paid state, insert the trusted purchase atomically, and then mark the corresponding draft completed. Retention and business-record obligations must be approved before changing either the 48-hour operational expiry or 30-day reconciliation expiry.
 
 ## Required Edge Function configuration
 
@@ -97,14 +100,14 @@ This branch does not deploy the function or enable checkout. After review and ex
 6. Configure the Turnstile widget for the action `private_checkout` in a non-public test harness. Send the tester token from a controlled test client, never from committed or browser-delivered code.
 7. Change `PRIVATE_CHECKOUT_ENABLED=true` only for a controlled synthetic sandbox test, then return it to `false`.
 8. Verify duplicate requests return the same unexpired Checkout URL and concurrent requests do not create multiple Sessions. Simulate an ambiguous provider timeout and confirm the retry reuses the identical body, `expires_at` and idempotency key.
-9. Verify the private draft expires and cleanup removes it. Confirm that `private_support_purchases` remains empty because no webhook exists.
+9. For a checkout-only environment, confirm that a Checkout Session alone creates no purchase. After installing the webhook migration, cleanup retains session-bound drafts until reconciliation. Follow the [Stripe Sandbox webhook runbook](private-support-stripe-webhook-deployment.md) to verify payment confirmation.
 
 Do not connect or enable the public booking button during this procedure.
 
 ## Security and launch blockers
 
 - A signed Stripe webhook and replay-safe payment verification are mandatory before real payments or purchase fulfilment.
-- The success page must not claim a verified purchase until it obtains server-verified payment state from the future webhook flow.
+- The success page must not claim a verified purchase until it obtains server-verified payment state from the webhook flow.
 - Stripe test and live keys, Prices and redirect URLs must remain isolated. The function rejects a key or Price whose mode does not match `STRIPE_CHECKOUT_ENVIRONMENT`.
 - Trusted proxy behaviour for `cf-connecting-ip` should be confirmed in the deployed Supabase environment. If unavailable, the email limit still applies and no shared fallback IP bucket is created.
 - Turnstile hostname/action validation requires the future widget to issue tokens for `private_checkout`.
