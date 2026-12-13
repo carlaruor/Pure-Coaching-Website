@@ -1,4 +1,4 @@
-import { createWebhookHandler } from "./index.ts";
+import { createWebhookHandler, notifyPrivateSupportPurchase } from "./index.ts";
 
 const timestamp = 1_800_000_000;
 const signingSecret = "whsec_synthetic";
@@ -98,11 +98,13 @@ function fixture(
   apiSession: unknown = paid,
   rpcOutcome = "completed",
   rpcStatus = 200,
+  notificationFetch?: typeof fetch,
 ) {
   const calls: Record<string, unknown>[] = [];
   let stripeCalls = 0;
   const env: Record<string, string> = {
     STRIPE_WEBHOOK_SECRET: signingSecret,
+    ...(notificationFetch ? { RESEND_API_KEY: "synthetic-resend-key" } : {}),
     STRIPE_CHECKOUT_ENVIRONMENT: "test",
     STRIPE_SECRET_KEY: "sk_test_synthetic",
     SUPABASE_URL: "https://supabase.invalid",
@@ -124,6 +126,12 @@ function fixture(
             "line_items,payment_intent",
           );
           return Promise.resolve(Response.json(apiSession));
+        }
+        if (
+          notificationFetch &&
+          !url.pathname.endsWith("/reconcile_private_support_checkout")
+        ) {
+          return notificationFetch(input, init);
         }
         equal(
           url.href,
@@ -266,4 +274,165 @@ Deno.test("acknowledges duplicates and surfaces missing drafts and database fail
       status,
     );
   }
+});
+
+const purchase = {
+  id: reference,
+  attempt: 1,
+  deadline: new Date((timestamp + 120) * 1000).toISOString(),
+  firstName: "Synthetic <img>",
+  lastName: "Tester",
+  email: "test@example.invalid",
+  phone: "0400000000",
+  packageName: "15 Sessions",
+  sessionCount: 15,
+  amountCents: 75000,
+  currency: "AUD",
+  paymentStatus: "paid",
+  livemode: false,
+  days: ["Mon", "Wed"],
+  time: "I'm flexible",
+  notes: "must never appear",
+  questionnaire: "must never appear",
+  checkoutUrl: "must never appear",
+};
+const providerId = "5cf8e134-3020-4d63-9151-32e42716b651";
+
+function notificationFixture(
+  provider = () => Response.json({ id: providerId }),
+  settle = true,
+) {
+  const emails: { key: string | null; body: string }[] = [];
+  const finishes: Record<string, unknown>[] = [];
+  const claims: Record<string, unknown>[] = [];
+  let attempt = 0;
+  let eligible = true;
+  const fetcher: typeof fetch = (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/claim_private_support_purchase_notification")) {
+      const selector = JSON.parse(String(init?.body));
+      claims.push(selector);
+      if (!eligible) return Promise.resolve(Response.json(null));
+      eligible = false;
+      return Promise.resolve(
+        Response.json({ ...purchase, attempt: ++attempt }),
+      );
+    }
+    if (
+      url.pathname.endsWith("/finish_private_support_purchase_notification")
+    ) {
+      finishes.push(JSON.parse(String(init?.body)));
+      return Promise.resolve(Response.json(settle));
+    }
+    equal(url.href, "https://api.resend.com/emails");
+    emails.push({
+      key: new Headers(init?.headers).get("Idempotency-Key"),
+      body: String(init?.body),
+    });
+    return Promise.resolve(provider());
+  };
+  return {
+    emails,
+    finishes,
+    claims,
+    fetcher,
+    release: () => eligible = true,
+    retry: () =>
+      notifyPrivateSupportPurchase({
+        p_purchase_id: reference,
+        p_livemode: false,
+      }, {
+        env: (key) =>
+          ({
+            SUPABASE_URL: "https://supabase.invalid",
+            SUPABASE_SECRET_KEYS: '{"default":"sb_secret_synthetic"}',
+            RESEND_API_KEY: "synthetic-resend-key",
+          } as Record<string, string>)[key],
+        fetcher,
+        now: () => timestamp * 1000,
+      }),
+  };
+}
+
+Deno.test("emails persisted data once across concurrent completed and duplicate webhooks", async () => {
+  const delivery = notificationFixture();
+  const created = fixture(paid, "completed", 200, delivery.fetcher);
+  const duplicate = fixture(paid, "duplicate", 200, delivery.fetcher);
+  const requests = await Promise.all([
+    request(),
+    request("checkout.session.async_payment_succeeded"),
+  ]);
+  for (
+    const response of await Promise.all([
+      created.handle(requests[0]),
+      duplicate.handle(requests[1]),
+    ])
+  ) equal(response.status, 200);
+  equal(delivery.claims.length, 2);
+  equal(delivery.emails.length, 1);
+  equal(delivery.finishes.length, 1);
+  equal(delivery.finishes[0].p_provider_id, providerId);
+  equal(delivery.claims[0].p_session_id, checkout.id);
+  const message = JSON.parse(delivery.emails[0].body);
+  equal(message.subject, "New Private Support Purchase – 15 Sessions");
+  equal(
+    message.from,
+    "Pure Coaching Website <notifications@pure-coaching.com.au>",
+  );
+  equal(message.to[0], "info@pure-coaching.com.au");
+  for (const content of ["&lt;img&gt;", "AUD 750.00", "Mon, Wed", reference]) {
+    equal(message.html.includes(content), true);
+  }
+  equal(message.html.includes("<img>"), false);
+  equal(delivery.emails[0].body.includes("must never appear"), false);
+});
+
+Deno.test("ambiguous Resend responses and persistence failures preserve payment and allow the identical retry", async () => {
+  let sent = false;
+  const delivery = notificationFixture(() => {
+    if (!sent) {
+      sent = true;
+      throw new Error("Synthetic timeout after acceptance");
+    }
+    return Response.json({ id: providerId });
+  }, false);
+  const { handle } = fixture(paid, "completed", 200, delivery.fetcher);
+  const response = await handle(await request());
+  equal(response.status, 200);
+  equal((await response.json()).outcome, "completed");
+  equal(delivery.finishes[0].p_retryable, true);
+  equal(await delivery.retry(), "not_claimed");
+  delivery.release();
+  equal(await delivery.retry(), "unavailable");
+  equal(delivery.finishes[1].p_attempt, 2);
+  equal(delivery.finishes[1].p_provider_id, providerId);
+  equal(delivery.emails[1].key, delivery.emails[0].key);
+  equal(delivery.emails[1].body, delivery.emails[0].body);
+});
+
+Deno.test("classifies provider failures and skips emails when no purchase was verified", async () => {
+  for (
+    const [status, name, retryable] of [
+      [200, "no_id", true],
+      [403, "validation_error", false],
+      [409, "invalid_idempotent_request", false],
+      [409, "concurrent_idempotent_requests", true],
+      [429, "rate_limit_exceeded", true],
+      [503, "internal_server_error", true],
+    ] as const
+  ) {
+    const delivery = notificationFixture(() =>
+      Response.json({ name }, { status })
+    );
+    equal(await delivery.retry(), retryable ? "retryable_failure" : "failed");
+    equal(delivery.finishes[0].p_retryable, retryable);
+    equal(delivery.finishes[0].p_provider_id, null);
+  }
+  const delivery = notificationFixture();
+  for (const state of ["missing", "mismatch"]) {
+    const { handle } = fixture(paid, state, 200, delivery.fetcher);
+    await handle(await request());
+  }
+  equal(delivery.claims.length, 0);
+  equal(delivery.emails.length, 0);
 });

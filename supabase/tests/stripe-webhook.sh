@@ -160,3 +160,60 @@ assert_result "set role service_role; select public.finalize_private_support_che
 assert_result "set role service_role; select test_claim(9, false)->>'outcome'" existing
 assert_result "set role service_role; select test_claim(9, true)->>'outcome'" conflict
 echo "Stripe webhook database tests passed"
+
+# Apply notification migration after creating verified purchases to check
+# that the prior records remain permanently ineligible for automatic delivery.
+"${db[@]}" -f supabase/migrations/20261213000000_private_support_purchase_notifications.sql
+assert_result "select count(*) from public.private_support_purchases where email_notification_queued_at is not null" 0
+assert_result "set role service_role; select public.claim_private_support_purchase_notification(false, 'cs_test_Synthetic1') is null" t
+assert_result "select has_function_privilege('anon', 'public.claim_private_support_purchase_notification(boolean,text,uuid)', 'execute')" f
+assert_result "select has_function_privilege('authenticated', 'public.finish_private_support_purchase_notification(uuid,integer,text,boolean)', 'execute')" f
+
+# A new verified purchase is eligible. Concurrent workers get one claim.
+assert_result "set role service_role; select test_reconcile(4, 'pi_Notification4')" completed
+assert_result "set role service_role; select public.claim_private_support_purchase_notification(true, 'cs_test_Synthetic4') is null" t
+claim="select coalesce(public.claim_private_support_purchase_notification(false, 'cs_test_Synthetic4')->>'attempt', 'none')"
+"${db[@]}" >"$cluster/email-first" <<SQL &
+begin;
+set role service_role;
+$claim;
+select pg_sleep(1);
+commit;
+SQL
+email_pid=$!
+"${db[@]}" >"$cluster/email-second" <<SQL
+begin;
+set role service_role;
+$claim;
+select pg_sleep(1);
+commit;
+SQL
+wait "$email_pid"
+[[ "$(cat "$cluster/email-first" "$cluster/email-second" | sed '/^$/d' | sort)" == $'1\nnone' ]]
+
+purchase_id="(select id from public.private_support_purchases where stripe_checkout_session_id = 'cs_test_Synthetic4')"
+finish="select public.finish_private_support_purchase_notification($purchase_id"
+age_attempt="update public.private_support_purchases set email_last_attempt_at = now() - interval '3 minutes' where id = $purchase_id"
+assert_result "set role service_role; $finish, 1, null, true)" t
+assert_result "select payment_status || ':' || email_status || ':' || email_attempt_count from public.private_support_purchases where id = $purchase_id" paid:failed:1
+assert_result "set role service_role; $claim" none
+assert_result "$age_attempt; set role service_role; $claim" 2
+assert_result "$age_attempt; set role service_role; $claim" 3
+provider_id=5cf8e134-3020-4d63-9151-32e42716b651
+assert_result "set role service_role; $finish, 2, '$provider_id', false)" f
+assert_result "$age_attempt; set role service_role; $claim" none
+assert_result "set role service_role; $finish, 3, '$provider_id', false)" t
+assert_result "select payment_status || ':' || email_status || ':' || email_attempt_count || ':' || email_provider_id from public.private_support_purchases where id = $purchase_id and email_sent_at is not null and email_last_attempt_at is not null" "paid:sent:3:$provider_id"
+assert_result "set role service_role; select test_reconcile(4, 'pi_Notification4'); $claim" $'duplicate\nnone'
+
+# An unresolved delivery beyond Resend's safe retry window is never reclaimed.
+"${db[@]}" -c "drop trigger test_checkout_update_failure on private.private_support_checkout_drafts"
+assert_result "set role service_role; select test_reconcile(5, 'pi_Notification5')" completed
+assert_result "set role service_role; select public.claim_private_support_purchase_notification(false, 'cs_test_Synthetic5')->>'attempt'" 1
+assert_result "update public.private_support_purchases
+  set email_notification_queued_at = now() - interval '24 hours',
+      email_last_attempt_at = now() - interval '3 minutes'
+  where stripe_checkout_session_id = 'cs_test_Synthetic5';
+  set role service_role;
+  select public.claim_private_support_purchase_notification(false, 'cs_test_Synthetic5') is null" t
+echo "Purchase notification database tests passed"

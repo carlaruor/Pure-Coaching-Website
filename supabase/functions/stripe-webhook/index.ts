@@ -97,6 +97,192 @@ function result(status: number, outcome: string): Response {
   });
 }
 
+const NOTIFICATION_FROM =
+  "Pure Coaching Website <notifications@pure-coaching.com.au>";
+const NOTIFICATION_TO = "info@pure-coaching.com.au";
+const NOTIFICATION_TIMEOUT_MS = 10_000;
+
+type PurchaseNotification = {
+  id: string;
+  attempt: number;
+  deadline: string;
+  firstName: string;
+  lastName: string;
+  email: string;
+  phone: string;
+  packageName: string;
+  sessionCount: number;
+  amountCents: number;
+  currency: string;
+  paymentStatus: string;
+  livemode: boolean;
+  days: string[] | null;
+  time: string | null;
+};
+
+function escapeHtml(value: string): string {
+  const entities: Record<string, string> = {
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "'": "&#39;",
+    '"': "&quot;",
+  };
+  return value.replace(/[&<>'"]/g, (character) => entities[character]);
+}
+
+function purchaseEmail(purchase: PurchaseNotification) {
+  // Package names are catalogued by the checkout draft. Strip header delimiters defensively.
+  const subject = `New Private Support Purchase – ${
+    purchase.packageName.replaceAll("\r", " ").replaceAll("\n", " ")
+  }`;
+  const sections = [
+    {
+      title: "Purchaser Details",
+      rows: [
+        ["Full name", `${purchase.firstName} ${purchase.lastName}`],
+        ["Email", purchase.email],
+        ["Phone", purchase.phone],
+      ],
+    },
+    {
+      title: "Purchase Details",
+      rows: [
+        ["Package", purchase.packageName],
+        ["Number of sessions", String(purchase.sessionCount)],
+        [
+          "Total paid",
+          `${purchase.currency} ${(purchase.amountCents / 100).toFixed(2)}`,
+        ],
+        ["Payment status", purchase.paymentStatus],
+      ],
+    },
+    {
+      title: "Booking Preferences",
+      rows: [
+        ["Preferred days", purchase.days?.join(", ") || "—"],
+        ["Preferred time", purchase.time || "—"],
+      ],
+    },
+  ];
+  const tables = sections.map(({ title, rows }) =>
+    `<h2 style="color:#1D252D;font-size:18px">${title}</h2><table style="width:100%;border-collapse:collapse;background:#f8fbfd;border:1px solid #B7DCF6">${
+      rows.map(([label, value]) =>
+        `<tr><th scope="row" style="padding:10px 12px;text-align:left;border-bottom:1px solid #e7edf1;color:#1D252D;width:34%;font-size:14px">${label}</th><td style="padding:10px 12px;border-bottom:1px solid #e7edf1;color:#020A0A;font-size:14px;white-space:pre-wrap">${
+          escapeHtml(value)
+        }</td></tr>`
+      ).join("")
+    }</table>`
+  ).join("");
+  const sandbox = purchase.livemode ? "" : "Stripe Sandbox purchase";
+  const reference = `Purchase Reference: ${purchase.id}`;
+  const html =
+    `<!doctype html><html><body style="margin:0;background:#f4f7f9;font-family:Arial,sans-serif;color:#020A0A"><div style="max-width:680px;margin:0 auto;padding:28px 16px"><div style="height:8px;background:#FF5900;border-radius:12px 12px 0 0"></div><div style="background:#fff;padding:28px;border-radius:0 0 12px 12px"><p style="margin:0 0 8px;color:#FF5900;font-size:12px;font-weight:700;letter-spacing:.12em;text-transform:uppercase">Pure Coaching website</p><h1 style="color:#1D252D;font-size:26px">${
+      escapeHtml(subject)
+    }</h1>${sandbox ? `<p>${sandbox}</p>` : ""}<p style="color:#42515c">${
+      escapeHtml(reference)
+    }</p>${tables}<p style="margin:22px 0 0;color:#5d6971;font-size:12px">This notification contains personal information. Handle it according to Pure Coaching’s privacy and retention procedures.</p></div></div></body></html>`;
+  const text = [
+    subject,
+    sandbox,
+    reference,
+    ...sections.map(({ title, rows }) =>
+      [title, ...rows.map(([label, value]) => `${label}: ${value}`)].join("\n")
+    ),
+  ].filter(Boolean).join("\n\n");
+  return {
+    from: NOTIFICATION_FROM,
+    to: [NOTIFICATION_TO],
+    subject,
+    html,
+    text,
+  };
+}
+
+export async function notifyPrivateSupportPurchase(
+  selector:
+    | { p_session_id: string; p_livemode: boolean }
+    | { p_purchase_id: string; p_livemode: boolean },
+  {
+    env = (key: string) => Deno.env.get(key),
+    fetcher = fetch,
+    now = Date.now,
+  } = {},
+): Promise<string> {
+  try {
+    const url = env("SUPABASE_URL");
+    const keys = env("SUPABASE_SECRET_KEYS");
+    const resendKey = env("RESEND_API_KEY");
+    if (!url || !keys || !resendKey) return "unavailable";
+    const apikey = parseSupabaseSecretKeys(keys);
+    const rpc = async (name: string, args: Record<string, unknown>) => {
+      const response = await fetcher(new URL(`/rest/v1/rpc/${name}`, url), {
+        method: "POST",
+        headers: { apikey, "Content-Type": "application/json" },
+        body: JSON.stringify(args),
+        signal: AbortSignal.timeout(NOTIFICATION_TIMEOUT_MS),
+        redirect: "error",
+      });
+      if (!response.ok) throw new Error("Notification state unavailable");
+      return await response.json();
+    };
+
+    const purchase: PurchaseNotification | null = await rpc(
+      "claim_private_support_purchase_notification",
+      selector,
+    );
+    if (!purchase) return "not_claimed";
+    // Never call the provider after the claim lease or the conservative retry window.
+    if (!(Date.parse(purchase.deadline) - now() > NOTIFICATION_TIMEOUT_MS)) {
+      return "claim_expired";
+    }
+
+    let providerId: string | null = null;
+    let retryable = true;
+    try {
+      const response = await fetcher("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          "Content-Type": "application/json",
+          "Idempotency-Key": `pure-private-support-purchase/${purchase.id}`,
+        },
+        body: JSON.stringify(purchaseEmail(purchase)),
+        signal: AbortSignal.timeout(NOTIFICATION_TIMEOUT_MS),
+        redirect: "error",
+      });
+      const body = await response.json().catch(() => null);
+      if (
+        response.ok && typeof body?.id === "string" &&
+        referenceFormat.test(body.id)
+      ) {
+        providerId = body.id;
+      }
+      retryable = !providerId && (
+        response.ok || response.status === 408 || response.status === 429 ||
+        response.status >= 500 ||
+        (response.status === 409 &&
+          body?.name === "concurrent_idempotent_requests")
+      );
+    } catch {
+      // A timeout or transport failure cannot establish whether Resend accepted it.
+    }
+
+    retryable = retryable && purchase.attempt < 3;
+    const finished = await rpc("finish_private_support_purchase_notification", {
+      p_purchase_id: purchase.id,
+      p_attempt: purchase.attempt,
+      p_provider_id: providerId,
+      p_retryable: retryable,
+    });
+    if (finished !== true) return "unavailable";
+    return providerId ? "sent" : retryable ? "retryable_failure" : "failed";
+  } catch {
+    // The payment transaction has already committed. Leave the durable claim recoverable.
+    return "unavailable";
+  }
+}
+
 export function createWebhookHandler({
   env = (key: string) => Deno.env.get(key),
   fetcher = fetch,
@@ -281,6 +467,13 @@ export function createWebhookHandler({
       switch (outcome) {
         case "completed":
         case "duplicate":
+          if (state === "paid") {
+            await notifyPrivateSupportPurchase({
+              p_session_id: session.id,
+              p_livemode: live,
+            }, { env, fetcher, now });
+          }
+          return result(200, outcome);
         case "closed":
           return result(200, outcome);
         case "missing":

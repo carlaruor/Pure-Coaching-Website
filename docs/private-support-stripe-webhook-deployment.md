@@ -23,9 +23,11 @@ The payment-related migrations must be present in this order.
 2. `20261127000000_private_support_checkout_drafts.sql`
 3. `20261127010000_harden_private_support_checkout_drafts.sql`
 4. `20261203000000_reconcile_private_support_stripe_payments.sql`
+5. `20261213000000_private_support_purchase_notifications.sql`
 
-If the first three are already applied, only the fourth migration should be
-pending. On a fresh project, review all pending baseline migrations. Apply
+If reconciliation is already installed, only the notification migration should
+be pending for this release. Review all pending baseline migrations on a fresh
+project. Apply
 the reviewed set with `supabase db push --linked`. This migration retires the
 v2 claim RPC. Deploy the matching `create-checkout-session` revision, which
 uses v3 to persist mode before contacting Stripe, before any future controlled
@@ -50,7 +52,8 @@ new schema. Keep checkout disabled if reverting the function alone.
    `sk_test_…` key and `STRIPE_CHECKOUT_ENVIRONMENT=test`. These two settings
    are shared with Checkout Session creation. Supabase supplies `SUPABASE_URL`
    and `SUPABASE_SECRET_KEYS`. The function uses the latter's `default`
-   service-role secret. Set the Stripe values in the Supabase dashboard or
+   service-role secret. Reuse the project’s existing `RESEND_API_KEY` with
+   access to send from `notifications@pure-coaching.com.au`. Set the Stripe values in the Supabase dashboard or
    use a protected env file outside the repo. Keep existing checkout secrets
    and the disabled flag as configured.
 
@@ -94,7 +97,10 @@ new schema. Keep checkout disabled if reverting the function alone.
    events untouched. From a privileged SQL console, check the synthetic
    record by session ID. Expect one purchase with `payment_status='paid'`
    and `stripe_livemode is false`, and its draft in `completed` state.
-   Inspect only the identifiers, status, environment, amount and count.
+   Inspect the identifiers, status, environment, amount and count. Confirm
+   one email at `info@pure-coaching.com.au`, marked as a Sandbox purchase in
+   the body, and verify `email_status='sent'`, the attempt count, timestamps
+   and Resend message ID in the purchase row.
 
 ## Reconciliation and limitations
 
@@ -119,7 +125,7 @@ new schema. Keep checkout disabled if reverting the function alone.
   mismatch or upstream failure. Investigate them without copying webhook
   payloads or secrets into logs. Stripe controls delivery retries. This
   release has no event replay or reconciliation job.
-- This webhook records the initial payment. Refunds, disputes, notifications,
+- This webhook records the initial payment. Refunds, disputes, questionnaire notifications,
   questionnaires and public payment-success handling are outside its scope.
 
 ## Draft retention and scheduling
@@ -149,6 +155,53 @@ new schema. Keep checkout disabled if reverting the function alone.
   separate so changing credentials cannot strand outstanding deliveries.
   Drafts purged before this migration and unmatched legacy sessions require
   manual investigation. No automatic historical reconciliation is provided.
+
+## Purchase notifications and recovery
+
+The notification migration queues new purchases without backfilling older
+rows. The webhook attempts delivery after the reconciliation RPC has
+committed. A failed email leaves the purchase paid. The email uses persisted
+purchase and booking fields. Sandbox purchases go to the configured internal
+inbox and carry a Sandbox marker in the body.
+
+The claim RPC allows up to three attempts, with a two-minute lease. A
+duplicate paid delivery may retry an eligible claim. A Resend timeout,
+transport failure, missing message ID on success, HTTP 408/429/5xx or
+concurrent-idempotency response can be retried. Other provider rejections
+are terminal. Each attempt uses the same key, `pure-private-support-purchase/<purchase-uuid>`.
+The retry window starts at purchase insertion and ends within 23 hours,
+leaving margin inside Resend’s 24-hour idempotency retention window. Keep
+the same Resend account and email payload throughout that window. A payload
+conflict stops retries. [Resend idempotency keys](https://resend.com/docs/dashboard/emails/idempotency-keys)
+
+For operator recovery:
+
+1. In a privileged Supabase SQL console, inspect only the purchase UUID, mode,
+   payment and email status, `email_notification_queued_at`,
+   `email_attempt_count`, `email_last_attempt_at`, `email_sent_at`,
+   `email_retryable` and `email_provider_id`. A `pending` row with a nonzero
+   attempt count can mean the worker stopped after making a provider request.
+   Check Resend’s request history before deciding whether to retry.
+2. For one eligible purchase, run the command below from a trusted operator
+   environment after the lease expires. Load `SUPABASE_URL`,
+   `SUPABASE_SECRET_KEYS` (a JSON object with the project’s `default`
+   server secret), and `RESEND_API_KEY` from approved secret storage. Use
+   the actual Supabase hostname in the network allowlist and select
+   `test` or `live` to match the purchase. The command prints only a status
+   and uses the same database claim and provider key as the webhook.
+
+   ```sh
+   deno run --allow-env=SUPABASE_URL,SUPABASE_SECRET_KEYS,RESEND_API_KEY      --allow-net=<supabase-project-ref>.supabase.co,api.resend.com      supabase/scripts/retry-private-support-notification.ts "$PURCHASE_UUID" test
+   ```
+
+3. Check the purchase row and Resend after the attempt. `sent` means Resend
+   accepted the message for delivery. The internal inbox or Resend delivery
+   record confirms delivery. There is no background retry schedule. For a
+   terminal rejection, exhausted claim, or an ambiguous result outside the
+   window, investigate in Resend and reconcile operationally. Never reset
+   the queue timestamp, attempt count or provider key to force a resend.
+   Previously completed purchases have a NULL queue timestamp and are
+   ineligible.
 
 ## Local verification
 
