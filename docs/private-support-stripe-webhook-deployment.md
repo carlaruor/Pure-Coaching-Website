@@ -61,13 +61,26 @@ new schema. Keep checkout disabled if reverting the function alone.
 
    [Supabase Edge Function secrets](https://supabase.com/docs/guides/functions/secrets)
 
-3. Deploy the matching checkout function and receiver. The committed `[functions.stripe-webhook]`
+3. Deploy the receiver once the reconciliation migration and matching checkout
+   function are in place. For an existing environment with both prerequisites,
+   deploy only `stripe-webhook`.
+
+   **Dashboard.** In the target project, go to **Edge Functions → Deploy a new
+   function → Via Editor**, or open the existing `stripe-webhook` function for
+   editing. Name it `stripe-webhook` and paste the contents of
+   [the webhook entrypoint](../supabase/functions/stripe-webhook/index.ts) into
+   the editor's `index.ts`. The entrypoint is self-contained. Deploy the
+   function and turn off JWT verification on its **Details** tab before
+   sending Stripe deliveries.
+
+   [Dashboard deployment](https://supabase.com/docs/guides/functions/quickstart-dashboard) · [JWT verification setting](https://supabase.com/kb/troubleshooting/edge-function-401-error-response)
+
+   **CLI.** The committed `[functions.stripe-webhook]`
    configuration disables gateway JWT verification because Stripe sends a
    signed request. The function authenticates the raw request with Stripe
    HMAC-SHA256 and rejects timestamps more than 300 seconds from its clock.
 
    ```sh
-   supabase functions deploy create-checkout-session --project-ref "$SANDBOX_SUPABASE_PROJECT_REF" --no-verify-jwt
    supabase functions deploy stripe-webhook --project-ref "$SANDBOX_SUPABASE_PROJECT_REF" --no-verify-jwt
    ```
 

@@ -1,5 +1,3 @@
-import { parseSupabaseSecretKeys } from "../create-checkout-session/index.ts";
-
 const API_VERSION = "2026-11-18.endive";
 const MAX_BODY_BYTES = 256 * 1024;
 const SIGNATURE_TOLERANCE_SECONDS = 300;
@@ -11,6 +9,27 @@ const eventTypes = new Set([
   "checkout.session.async_payment_failed",
   "checkout.session.expired",
 ]);
+
+function parseSupabaseSecretKeys(raw: string): string {
+  let keys: unknown;
+  try {
+    keys = JSON.parse(raw);
+  } catch {
+    throw new Error(
+      "Missing or invalid server configuration: SUPABASE_SECRET_KEYS",
+    );
+  }
+  if (!keys || typeof keys !== "object" || Array.isArray(keys)) {
+    throw new Error(
+      "Missing or invalid server configuration: SUPABASE_SECRET_KEYS",
+    );
+  }
+  const key = (keys as Record<string, unknown>).default;
+  if (typeof key !== "string" || !key.trim()) {
+    throw new Error("Missing default Supabase secret key");
+  }
+  return key;
+}
 
 async function readBody(request: Request): Promise<Uint8Array<ArrayBuffer>> {
   if (!request.body) throw new Error("Missing body");
