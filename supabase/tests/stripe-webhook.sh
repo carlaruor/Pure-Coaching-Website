@@ -9,7 +9,7 @@ pg_ctl -D "$cluster/data" -l "$cluster/postgres.log" \
   -o "-c listen_addresses='' -k '$cluster'" -w start >/dev/null
 db=(psql -X -qAt -v ON_ERROR_STOP=1 -h "$cluster" -U postgres -d postgres)
 "${db[@]}" -c 'create role anon; create role authenticated; create role service_role bypassrls;'
-for migration in supabase/migrations/*private_support*.sql; do
+for migration in supabase/migrations/202611*private_support*.sql; do
   "${db[@]}" -f "$migration"
 done
 "${db[@]}" <<'SQL'
@@ -20,16 +20,28 @@ insert into private.private_support_checkout_drafts (
 )
 select md5('draft' || n)::uuid, gen_random_uuid(), repeat('a', 64),
        '{"purchaser":{"firstName":"Synthetic","lastName":"Tester","email":"test@example.invalid","phone":"0400000000"},"booking":{}}',
-       '15-sessions', '15 Sessions', 15, 75000, 'price_Synthetic', (case when n = 6 then 'cs_live_Synthetic' else 'cs_test_Synthetic' end) || n,
+       '15-sessions', '15 Sessions', 15, 75000, 'price_Synthetic', (case when n = 7 then null when n = 6 then 'cs_live_Synthetic' else 'cs_test_Synthetic' end) || n,
        'expired', now() - interval '40 days', now() - interval '38 days', now() - interval '10 days'
-from generate_series(1, 6) as n;
+from generate_series(1, 7) as n;
+SQL
+"${db[@]}" -f supabase/migrations/20261203000000_reconcile_private_support_stripe_payments.sql
+"${db[@]}" <<'SQL'
+create function public.test_claim(n integer, live boolean)
+returns jsonb language sql security invoker as $$
+  select public.claim_private_support_checkout_draft_v3(
+    md5('claim' || n)::uuid, repeat('b', 64),
+    '{"purchaser":{"firstName":"Synthetic","lastName":"Tester","email":"test@example.invalid","phone":"0400000000"},"booking":{}}',
+    '15-sessions', '15 Sessions', 15::smallint, 75000, 'AUD', 'price_Synthetic',
+    '{"mode":"payment"}', now() + interval '1 hour', live
+  );
+$$;
 
 create function public.test_reconcile(n integer, intent text, state text default 'paid',
   amount integer default 75000, live boolean default false, price text default 'price_Synthetic')
 returns text language sql security invoker as $$
   select public.reconcile_private_support_checkout(
     md5('draft' || n)::uuid, 'cs_test_Synthetic' || n, intent,
-    price, amount, 'AUD', live, state
+    price, amount, 'AUD', live, 1800000000, state
   );
 $$;
 SQL
@@ -51,8 +63,9 @@ assert_result "set role service_role; select test_reconcile(99, 'pi_Missing')" m
 assert_result "set role service_role; select test_reconcile(2, null, 'expired')" closed
 assert_result "set role service_role; select test_reconcile(3, null, 'failed')" closed
 assert_result "select count(*) from public.private_support_purchases" 0
-assert_result "select has_function_privilege('anon', 'public.reconcile_private_support_checkout(uuid,text,text,text,integer,text,boolean,text)', 'execute')" f
-assert_result "select has_function_privilege('authenticated', 'public.reconcile_private_support_checkout(uuid,text,text,text,integer,text,boolean,text)', 'execute')" f
+assert_result "select has_function_privilege('anon', 'public.reconcile_private_support_checkout(uuid,text,text,text,integer,text,boolean,bigint,text)', 'execute')" f
+assert_result "select has_function_privilege('authenticated', 'public.reconcile_private_support_checkout(uuid,text,text,text,integer,text,boolean,bigint,text)', 'execute')" f
+assert_result "select has_function_privilege('service_role', 'public.claim_private_support_checkout_draft_v2(uuid,text,jsonb,text,text,smallint,integer,text,text,jsonb,timestamptz)', 'execute')" f
 
 # Hold the row lock after completing the draft while a second connection
 # reconciles the same payment. A later terminal event must also be harmless.
@@ -99,10 +112,51 @@ assert_result "select count(*) from public.private_support_purchases" 1
 assert_result "select status from private.private_support_checkout_drafts where stripe_checkout_session_id = 'cs_test_Synthetic5'" expired
 assert_result "set role service_role; select public.cleanup_private_support_checkout_drafts()" 1
 assert_result "set role service_role; select test_reconcile(1, 'pi_Synthetic1')" duplicate
-assert_result "select count(*) from private.private_support_checkout_drafts where status <> 'completed'" 5
+assert_result "select count(*) from private.private_support_checkout_drafts where status <> 'completed'" 6
 assert_result "set role service_role; select public.reconcile_private_support_checkout(
   md5('draft6')::uuid, 'cs_live_Synthetic6', 'pi_Synthetic6', 'price_Synthetic',
-  75000, 'AUD', true, 'paid')" completed
+  75000, 'AUD', true, 1800000000, 'paid')" completed
 assert_result "select count(*) from public.private_support_purchases where payment_status = 'paid' and stripe_livemode is true" 1
 assert_result "select count(*) from public.private_support_purchases where payment_status = 'paid' and stripe_livemode is false" 1
+# Replay within the grace period must not restart the clock. Age two
+# verified unpaid records while leaving locally expired, unresolved rows alone.
+assert_result "set role service_role; select test_reconcile(2, null, 'expired')" duplicate
+assert_result "update private.private_support_checkout_drafts
+  set stripe_terminal_unpaid_at = now() - interval '31 days'
+  where stripe_checkout_session_id in ('cs_test_Synthetic2', 'cs_test_Synthetic3');
+  set role service_role; select public.cleanup_private_support_checkout_drafts()" 3
+assert_result "select count(*) from private.private_support_checkout_drafts where stripe_checkout_session_id in ('cs_test_Synthetic4', 'cs_test_Synthetic5')" 2
+assert_result "set role service_role; select test_reconcile(7, 'pi_Legacy')" mismatch
+
+# A claimed test draft with no saved session survives cleanup and can be bound
+# by reconciliation, but only using its original mode and Stripe expiry.
+assert_result "set role service_role; select test_claim(8, false)->>'outcome'" claimed
+assert_result "set role service_role; select test_claim(8, true)->>'outcome'" conflict
+"${db[@]}" -c "update private.private_support_checkout_drafts
+  set created_at = now() - interval '40 days', expires_at = now() - interval '38 days',
+      reconciliation_expires_at = now() - interval '10 days',
+      stripe_request_expires_at = now() - interval '40 days' + interval '1 hour'
+  where client_request_id = md5('claim8')::uuid"
+assert_result "set role service_role; select public.cleanup_private_support_checkout_drafts()" 0
+recover="select public.reconcile_private_support_checkout(
+  opaque_reference, 'cs_test_Recovered', 'pi_Recovered', 'price_Synthetic',
+  75000, 'AUD', false, floor(extract(epoch from stripe_request_expires_at))::bigint, 'paid')
+  from private.private_support_checkout_drafts where client_request_id = md5('claim8')::uuid"
+assert_result "set role service_role; ${recover/cs_test_Recovered/cs_live_Recovered}" mismatch
+assert_result "set role service_role; ${recover/false/true}" mismatch
+cross_mode=${recover/cs_test_Recovered/cs_live_Recovered}
+assert_result "set role service_role; ${cross_mode/false/true}" mismatch
+assert_result "set role service_role; ${recover/::bigint/::bigint + 1}" mismatch
+assert_result "set role service_role; $recover" completed
+assert_result "select status || ':' || stripe_checkout_session_id from private.private_support_checkout_drafts where client_request_id = md5('claim8')::uuid" completed:cs_test_Recovered
+assert_result "set role service_role; $recover" duplicate
+
+# An open sandbox Checkout URL cannot be returned after a live credential switch.
+assert_result "set role service_role; select test_claim(9, false)->>'outcome'" claimed
+assert_result "set role service_role; select public.finalize_private_support_checkout_draft(
+  opaque_reference, payload_hash, 'cs_test_Bound', 'https://checkout.stripe.com/synthetic',
+  stripe_request_expires_at) from private.private_support_checkout_drafts
+  where client_request_id = md5('claim9')::uuid" t
+assert_result "set role service_role; select test_claim(9, false)->>'outcome'" existing
+assert_result "set role service_role; select test_claim(9, true)->>'outcome'" conflict
 echo "Stripe webhook database tests passed"

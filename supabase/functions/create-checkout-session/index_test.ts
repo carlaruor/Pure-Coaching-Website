@@ -135,7 +135,7 @@ function successfulRpc(
       if (name === "enforce_form_submission_rate_limit") {
         return { data: true, error: null };
       }
-      if (name === "claim_private_support_checkout_draft_v2") {
+      if (name === "claim_private_support_checkout_draft_v3") {
         return {
           data: {
             ...claimOutcome,
@@ -359,7 +359,7 @@ Deno.test("creates one Stripe Checkout Session using an opaque reference and ser
   );
   assert(
     rpcCalls.filter((call) =>
-      call.name === "claim_private_support_checkout_draft_v2"
+      call.name === "claim_private_support_checkout_draft_v3"
     ).length === 1,
   );
   assert(
@@ -514,11 +514,12 @@ Deno.test("uses the email limit without a global fallback when the trusted IP is
   );
 });
 
-Deno.test("retries an ambiguous Stripe failure with identical persisted parameters", async () => {
+async function verifyAmbiguousCheckoutRetry(failFinalization: boolean) {
   let storedRequest: unknown;
   let storedExpiry: unknown;
   let checkoutAttempts = 0;
   let failedDraftCalls = 0;
+  let finalizeAttempts = 0;
   const checkoutBodies: string[] = [];
   const idempotencyKeys: string[] = [];
   const rpc: CheckoutRpcClient = {
@@ -526,7 +527,8 @@ Deno.test("retries an ambiguous Stripe failure with identical persisted paramete
       if (name === "enforce_form_submission_rate_limit") {
         return { data: true, error: null };
       }
-      if (name === "claim_private_support_checkout_draft_v2") {
+      if (name === "claim_private_support_checkout_draft_v3") {
+        assert(args?.p_stripe_livemode === false);
         storedRequest ??= args?.p_stripe_request_data;
         storedExpiry ??= args?.p_stripe_request_expires_at;
         return {
@@ -541,6 +543,12 @@ Deno.test("retries an ambiguous Stripe failure with identical persisted paramete
         };
       }
       if (name === "finalize_private_support_checkout_draft") {
+        if (++finalizeAttempts === 1 && failFinalization) {
+          return {
+            data: null,
+            error: { message: "Synthetic persistence failure" },
+          };
+        }
         return { data: true, error: null };
       }
       if (name === "fail_private_support_checkout_draft") {
@@ -574,7 +582,7 @@ Deno.test("retries an ambiguous Stripe failure with identical persisted paramete
       idempotencyKeys.push(
         new Headers(init?.headers).get("Idempotency-Key") || "",
       );
-      if (checkoutAttempts === 1) {
+      if (checkoutAttempts === 1 && !failFinalization) {
         return new Response(JSON.stringify({ error: { type: "api_error" } }), {
           status: 500,
         });
@@ -608,7 +616,9 @@ Deno.test("retries an ambiguous Stripe failure with identical persisted paramete
 
   const first = await handler(jsonRequest(validPayload()));
   const firstResult = await first.json();
-  assert(first.status === 503 && firstResult.code === "CHECKOUT_RETRY_PENDING");
+  assert(first.status === (failFinalization ? 500 : 503));
+  assert(firstResult.ok === false && !("checkoutUrl" in firstResult));
+  if (!failFinalization) assert(firstResult.code === "CHECKOUT_RETRY_PENDING");
   const second = await handler(jsonRequest(validPayload()));
   assert(second.status === 200, await second.text());
   assert(
@@ -620,9 +630,15 @@ Deno.test("retries an ambiguous Stripe failure with identical persisted paramete
   );
   assert(
     failedDraftCalls === 0,
-    "Ambiguous provider failures must remain retryable",
+    "Ambiguous responses or persistence failures must remain retryable",
   );
-});
+}
+
+Deno.test("retries an ambiguous Stripe failure with identical persisted parameters", () =>
+  verifyAmbiguousCheckoutRetry(false));
+
+Deno.test("retries a created Stripe session after finalization fails without releasing the URL", () =>
+  verifyAmbiguousCheckoutRetry(true));
 
 Deno.test("rejects a concurrent duplicate before contacting Stripe", async () => {
   const rpcCalls: Array<{ name: string; args?: Record<string, unknown> }> = [];

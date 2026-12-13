@@ -157,72 +157,83 @@ export function createWebhookHandler({
     }
 
     try {
-      let paymentIntent: string | null = null;
-      let priceId: string | null = null;
+      const stripeKey = env("STRIPE_SECRET_KEY");
+      if (!stripeKey?.startsWith(`sk_${environment}_`)) {
+        return result(503, "unavailable");
+      }
+      const url = new URL(
+        `https://api.stripe.com/v1/checkout/sessions/${session.id}`,
+      );
+      url.searchParams.append("expand[]", "line_items");
+      url.searchParams.append("expand[]", "payment_intent");
+      const response = await fetcher(url, {
+        headers: {
+          Authorization: `Bearer ${stripeKey}`,
+          "Stripe-Version": API_VERSION,
+        },
+        signal: AbortSignal.timeout(10_000),
+        redirect: "error",
+      });
+      if (!response.ok) return result(503, "stripe_unavailable");
+
+      const confirmed = await response.json();
+      const intent = confirmed?.payment_intent;
+      const items = confirmed?.line_items;
+      const item = items?.data?.[0];
+      if (
+        confirmed?.object !== "checkout.session" ||
+        confirmed.id !== session.id ||
+        confirmed.client_reference_id !== reference ||
+        confirmed.metadata?.checkout_reference !== reference ||
+        confirmed.livemode !== live || confirmed.mode !== "payment" ||
+        !Number.isSafeInteger(confirmed.expires_at) ||
+        confirmed.expires_at <= 0 ||
+        confirmed.amount_total !== session.amount_total ||
+        confirmed.currency !== "aud" ||
+        items?.has_more !== false || !Array.isArray(items.data) ||
+        items.data.length !== 1 ||
+        item?.quantity !== 1 || item.currency !== "aud" ||
+        item.amount_total !== session.amount_total ||
+        item.price?.livemode !== live || item.price.type !== "one_time" ||
+        item.price.currency !== "aud" ||
+        item.price.unit_amount !== session.amount_total ||
+        typeof item.price.id !== "string" || item.price.id.length > 255 ||
+        !/^price_[A-Za-z0-9]+$/.test(item.price.id)
+      ) return result(409, "stripe_payment_mismatch");
+
+      const validIntent = intent?.object === "payment_intent" &&
+        typeof intent.id === "string" && intent.id.length <= 255 &&
+        /^pi_[A-Za-z0-9]+$/.test(intent.id) &&
+        intent.id === session.payment_intent &&
+        intent.livemode === live &&
+        intent.metadata?.checkout_reference === reference &&
+        intent.currency === "aud";
+
       if (state === "paid") {
         if (
-          typeof session.payment_intent !== "string" ||
-          session.payment_intent.length > 255 ||
-          !/^pi_[A-Za-z0-9]+$/.test(session.payment_intent)
-        ) return result(400, "invalid_session");
-
-        const stripeKey = env("STRIPE_SECRET_KEY");
-        if (!stripeKey?.startsWith(`sk_${environment}_`)) {
-          return result(503, "unavailable");
-        }
-        const url = new URL(
-          `https://api.stripe.com/v1/checkout/sessions/${session.id}`,
-        );
-        url.searchParams.append("expand[]", "line_items");
-        url.searchParams.append("expand[]", "payment_intent");
-        const response = await fetcher(url, {
-          headers: {
-            Authorization: `Bearer ${stripeKey}`,
-            "Stripe-Version": API_VERSION,
-          },
-          signal: AbortSignal.timeout(10_000),
-          redirect: "error",
-        });
-        if (!response.ok) return result(503, "stripe_unavailable");
-
-        const confirmed = await response.json();
-        const intent = confirmed.payment_intent;
-        const items = confirmed.line_items;
-        const item = items?.data?.[0];
-        if (
-          confirmed.object !== "checkout.session" ||
-          confirmed.id !== session.id ||
-          confirmed.client_reference_id !== reference ||
-          confirmed.metadata?.checkout_reference !== reference ||
-          confirmed.livemode !== live || confirmed.mode !== "payment" ||
           confirmed.status !== "complete" ||
           confirmed.payment_status !== "paid" ||
-          confirmed.amount_total !== session.amount_total ||
-          confirmed.currency !== "aud" ||
-          intent?.object !== "payment_intent" ||
-          intent.id !== session.payment_intent ||
-          intent.livemode !== live || intent.status !== "succeeded" ||
-          intent.metadata?.checkout_reference !== reference ||
-          intent.currency !== "aud" ||
-          intent.amount_received !== session.amount_total ||
-          items?.has_more !== false || !Array.isArray(items.data) ||
-          items.data.length !== 1 ||
-          item.quantity !== 1 || item.currency !== "aud" ||
-          item.amount_total !== session.amount_total ||
-          item.price?.livemode !== live || item.price.type !== "one_time" ||
-          item.price.currency !== "aud" ||
-          item.price.unit_amount !== session.amount_total ||
-          typeof item.price.id !== "string" || item.price.id.length > 255 ||
-          !/^price_[A-Za-z0-9]+$/.test(item.price.id)
+          !validIntent || intent.status !== "succeeded" ||
+          intent.amount_received !== session.amount_total
         ) return result(409, "stripe_payment_mismatch");
-        paymentIntent = intent.id;
-        priceId = item.price.id;
+      } else {
+        const definitelyUnpaid = confirmed.payment_status === "unpaid" && (
+          (state === "expired" && confirmed.status === "expired" &&
+            intent === null && session.payment_intent === null) ||
+          (confirmed.status === session.status && validIntent &&
+            intent.status === "canceled" && intent.amount_received === 0)
+        );
+        // A failed asynchronous attempt may still have a retryable or
+        // processing PaymentIntent. Such a draft gets no deletion deadline.
+        if (!definitelyUnpaid) {
+          return result(200, "retained_for_reconciliation");
+        }
       }
 
       const supabaseUrl = env("SUPABASE_URL");
       const keys = env("SUPABASE_SECRET_KEYS");
       if (!supabaseUrl || !keys) return result(503, "unavailable");
-      const response = await fetcher(
+      const rpcResponse = await fetcher(
         new URL("/rest/v1/rpc/reconcile_private_support_checkout", supabaseUrl),
         {
           method: "POST",
@@ -235,8 +246,9 @@ export function createWebhookHandler({
           body: JSON.stringify({
             p_reference: reference,
             p_session_id: session.id,
-            p_payment_intent_id: paymentIntent,
-            p_price_id: priceId,
+            p_payment_intent_id: state === "paid" ? intent.id : null,
+            p_price_id: item.price.id,
+            p_session_expires_at: confirmed.expires_at,
             p_amount: session.amount_total,
             p_currency: "AUD",
             p_livemode: live,
@@ -244,16 +256,16 @@ export function createWebhookHandler({
           }),
         },
       );
-      if (!response.ok) return result(503, "database_unavailable");
+      if (!rpcResponse.ok) return result(503, "database_unavailable");
 
-      const outcome = await response.json();
+      const outcome = await rpcResponse.json();
       switch (outcome) {
         case "completed":
         case "duplicate":
         case "closed":
           return result(200, outcome);
         case "missing":
-          // Checkout creation may not have persisted the session binding yet.
+          // Preserve a retryable error for a genuinely missing draft.
           return result(503, outcome);
         case "mismatch":
           return result(409, outcome);

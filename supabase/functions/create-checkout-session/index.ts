@@ -642,8 +642,9 @@ async function claimDraft(
   payloadHash: string,
   stripeRequestData: PersistedStripeRequest,
   requestExpiresAt: Date,
+  environment: StripeEnvironment,
 ): Promise<CheckoutClaim> {
-  const result = await supabase.rpc("claim_private_support_checkout_draft_v2", {
+  const result = await supabase.rpc("claim_private_support_checkout_draft_v3", {
     p_client_request_id: booking.clientRequestId,
     p_payload_hash: payloadHash,
     p_booking_data: { purchaser: booking.purchaser, booking: booking.booking },
@@ -655,6 +656,7 @@ async function claimDraft(
     p_stripe_price_id: selectedPackage.priceId,
     p_stripe_request_data: stripeRequestData,
     p_stripe_request_expires_at: requestExpiresAt.toISOString(),
+    p_stripe_livemode: environment === "live",
   });
   if (
     result.error || !result.data || typeof result.data !== "object" ||
@@ -1035,6 +1037,7 @@ export function createCheckoutHandler(
         payloadHash,
         candidateStripeRequest,
         requestExpiresAt,
+        environment,
       );
       const existingResponse = checkoutClaimResponse(origin, claim);
       if (existingResponse) return existingResponse;

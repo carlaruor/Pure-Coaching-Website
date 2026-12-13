@@ -51,20 +51,11 @@ Review and manually apply, in order:
 
 The second migration creates `private.private_support_checkout_drafts`, enables RLS, revokes `public`, `anon` and `authenticated` access, and grants access only to `service_role`. The public-schema RPC wrappers exist only because the private schema is not exposed through PostgREST; execution is revoked from browser roles.
 
-The original draft migration has already been applied. Apply the incremental migration `supabase/migrations/20261127010000_harden_private_support_checkout_drafts.sql` before deploying this function revision. It stores the exact Stripe request inputs and requested expiry used by the first attempt, replaces the claim RPC with `claim_private_support_checkout_draft_v2`, and introduces a separate 30-day reconciliation expiry.
-
-A draft stops being operational after 48 hours. The checkout-only migrations
-set a separate 30-day reconciliation deadline. Once the [payment webhook
-migration](private-support-stripe-webhook-deployment.md) is applied, age-based
-cleanup retains session-bound drafts whose purchase has yet to be recorded.
-The retention policy for these drafts and durable purchases requires
-business/privacy approval.
-
-After approval, schedule this statement hourly with Supabase Cron so cleanup does not depend on new traffic:
-
-```sql
-select public.cleanup_private_support_checkout_drafts();
-```
+The historical draft hardening migration stores immutable Stripe request
+inputs and the original session expiry. The [webhook migration and deployment
+runbook](private-support-stripe-webhook-deployment.md) describes the required
+v3 claim RPC, the compatible checkout function deployment order and current
+cleanup policy.
 
 ## Required Edge Function configuration
 
@@ -93,14 +84,14 @@ In test mode, the function also requires the server-only tester token in the `X-
 This branch does not deploy the function or enable checkout. After review and explicit approval:
 
 1. Create three one-time Stripe **test-mode** Prices in AUD for exactly 25000, 50000 and 75000 cents.
-2. Confirm the original draft migration is present, then apply the incremental hardening migration to the intended Supabase project.
+2. Apply the checkout and reconciliation migrations in the order listed in the webhook runbook for the intended Supabase project.
 3. Confirm the draft table is in the non-exposed `private` schema and browser roles cannot execute any checkout-draft RPC.
 4. Configure only test-mode Stripe secrets, a high-entropy tester token, trusted staging URLs and `PRIVATE_CHECKOUT_ENABLED=false`.
 5. Deploy with `supabase functions deploy create-checkout-session --no-verify-jwt`. JWT verification is disabled because the public endpoint uses strict origin checks, Turnstile, rate limits and server-side validation.
 6. Configure the Turnstile widget for the action `private_checkout` in a non-public test harness. Send the tester token from a controlled test client, never from committed or browser-delivered code.
 7. Change `PRIVATE_CHECKOUT_ENABLED=true` only for a controlled synthetic sandbox test, then return it to `false`.
 8. Verify duplicate requests return the same unexpired Checkout URL and concurrent requests do not create multiple Sessions. Simulate an ambiguous provider timeout and confirm the retry reuses the identical body, `expires_at` and idempotency key.
-9. For a checkout-only environment, confirm that a Checkout Session alone creates no purchase. After installing the webhook migration, cleanup retains session-bound drafts until reconciliation. Follow the [Stripe Sandbox webhook runbook](private-support-stripe-webhook-deployment.md) to verify payment confirmation.
+9. For a checkout-only environment, confirm that a Checkout Session alone creates no purchase. After installing the webhook migration, cleanup retains unresolved drafts until reconciliation or privileged review. Follow the [Stripe Sandbox webhook runbook](private-support-stripe-webhook-deployment.md) to verify payment confirmation.
 
 Do not connect or enable the public booking button during this procedure.
 

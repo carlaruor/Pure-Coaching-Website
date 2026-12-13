@@ -1,6 +1,7 @@
 # Private Support Stripe Sandbox webhook deployment
 
-Keep `PRIVATE_CHECKOUT_ENABLED=false` throughout this rollout. Use the intended
+Keep `PRIVATE_CHECKOUT_ENABLED=false` throughout this rollout and let any in-flight
+checkout creation requests finish before applying the migration. Use the intended
 Supabase Sandbox or staging project and the same Stripe Sandbox that owns its
 configured prices and Checkout Sessions.
 
@@ -25,7 +26,11 @@ The payment-related migrations must be present in this order.
 
 If the first three are already applied, only the fourth migration should be
 pending. On a fresh project, review all pending baseline migrations. Apply
-the reviewed set with `supabase db push --linked`.
+the reviewed set with `supabase db push --linked`. This migration retires the
+v2 claim RPC. Deploy the matching `create-checkout-session` revision, which
+uses v3 to persist mode before contacting Stripe, before any future controlled
+checkout testing. An older checkout function cannot claim drafts against the
+new schema. Keep checkout disabled if reverting the function alone.
 
 ## Configure Stripe and deploy the receiver
 
@@ -56,12 +61,13 @@ the reviewed set with `supabase db push --linked`.
 
    [Supabase Edge Function secrets](https://supabase.com/docs/guides/functions/secrets)
 
-3. Deploy only the receiver. The committed `[functions.stripe-webhook]`
+3. Deploy the matching checkout function and receiver. The committed `[functions.stripe-webhook]`
    configuration disables gateway JWT verification because Stripe sends a
    signed request. The function authenticates the raw request with Stripe
    HMAC-SHA256 and rejects timestamps more than 300 seconds from its clock.
 
    ```sh
+   supabase functions deploy create-checkout-session --project-ref "$SANDBOX_SUPABASE_PROJECT_REF" --no-verify-jwt
    supabase functions deploy stripe-webhook --project-ref "$SANDBOX_SUPABASE_PROJECT_REF" --no-verify-jwt
    ```
 
@@ -89,18 +95,47 @@ the reviewed set with `supabase db push --linked`.
 - Only `stripe_livemode is true` denotes a live purchase. Sandbox rows are
   explicitly false and older rows have unknown provenance (NULL). Future
   live fulfilment and reporting must use the explicit live predicate.
-- Age-based cleanup retains every session-bound draft whose purchase has
-  yet to be recorded, including locally expired drafts and drafts with an
-  unpaid Stripe terminal event. These drafts contain booking data. Review
-  them through a privileged retention process and confirm their final
-  Stripe state before deletion. A draft deleted before this migration or
-  a session whose ID was never persisted needs manual investigation.
+- Checkout v3 stores Stripe mode before creating a session. Bound legacy drafts
+  get their mode from the stored Stripe session ID prefix. Unbound legacy drafts
+  have unknown provenance and require privileged review. Reconciliation can
+  bind an unbound v3 draft from verified Stripe data when the opaque reference,
+  mode, price, amount, currency and original session expiry all match. The
+  binding and purchase commit together. The browser receives a Checkout URL
+  only after the creation function persists the session ID.
 - Workbench shows non-2xx deliveries for a missing draft, verification
   mismatch or upstream failure. Investigate them without copying webhook
   payloads or secrets into logs. Stripe controls delivery retries. This
   release has no event replay or reconciliation job.
 - This webhook records the initial payment. Refunds, disputes, notifications,
   questionnaires and public payment-success handling are outside its scope.
+
+## Draft retention and scheduling
+
+- Checkout's 48-hour operational window only limits reuse. It is independent
+  of payment finality. Completed drafts are eligible for deletion after their
+  original 30-day reconciliation deadline.
+- An expired session qualifies for unpaid cleanup only when the signed event
+  is confirmed by a current Stripe API read as expired and unpaid, with no
+  PaymentIntent or a cancelled PaymentIntent with zero amount received. An
+  asynchronous failure only qualifies if the current session is unpaid and
+  its matching PaymentIntent is cancelled with zero amount received.
+- A definitively unpaid draft becomes eligible after both the original
+  reconciliation deadline and 30 days from the first verified terminal
+  observation. Duplicate deliveries do not reset the clock. A local expiry,
+  an unbound session, or an asynchronous failure with a processing or retryable
+  PaymentIntent gives the draft no automatic deletion deadline.
+- Checkout claims call cleanup. The repository defines no Cron job, and the
+  hosted schedule was not verified. With checkout disabled, claim-driven
+  cleanup does not run. In the target project's Cron dashboard, check for an
+  existing job. After retention approval, schedule one hourly job if none
+  exists, with privileges to execute `select public.cleanup_private_support_checkout_drafts();`.
+  Verify its first run in Cron and avoid duplicate schedules.
+- Review retained unresolved and legacy drafts through a privileged process.
+  Check Stripe in the original mode and account, and establish the outcome
+  before deleting booking data. Keep Sandbox and live projects and endpoints
+  separate so changing credentials cannot strand outstanding deliveries.
+  Drafts purged before this migration and unmatched legacy sessions require
+  manual investigation. No automatic historical reconciliation is provided.
 
 ## Local verification
 

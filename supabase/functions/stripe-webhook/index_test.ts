@@ -14,7 +14,8 @@ const checkout = {
   metadata: { checkout_reference: reference },
   amount_total: 75000,
   currency: "aud",
-  payment_intent: "pi_Synthetic",
+  payment_intent: "pi_Synthetic" as string | null,
+  expires_at: timestamp + 3600,
 };
 const paid = {
   ...checkout,
@@ -93,7 +94,11 @@ async function request(
   });
 }
 
-function fixture(apiSession = paid, rpcOutcome = "completed", rpcStatus = 200) {
+function fixture(
+  apiSession: unknown = paid,
+  rpcOutcome = "completed",
+  rpcStatus = 200,
+) {
   const calls: Record<string, unknown>[] = [];
   let stripeCalls = 0;
   const env: Record<string, string> = {
@@ -174,25 +179,56 @@ Deno.test("unpaid completion is skipped and asynchronous success is processed", 
   equal(calls[0].p_state, "paid");
 });
 
-Deno.test("expired and asynchronous failed payments only reconcile terminal state", async () => {
-  const { handle, calls, stripeCalls } = fixture(paid, "closed");
+Deno.test("starts retention only after Stripe confirms the session is definitively unpaid", async () => {
+  const expired = {
+    ...checkout,
+    status: "expired",
+    payment_status: "unpaid",
+    payment_intent: null,
+  };
+  const failed = { ...checkout, payment_status: "unpaid" };
   for (
-    const [type, status] of [
-      ["checkout.session.expired", "expired"],
-      ["checkout.session.async_payment_failed", "complete"],
-    ]
+    const [event, snapshot, apiSession, state] of [
+      ["checkout.session.expired", expired, { ...paid, ...expired }, "expired"],
+      ["checkout.session.async_payment_failed", failed, {
+        ...paid,
+        payment_status: "unpaid",
+        payment_intent: {
+          ...paid.payment_intent,
+          status: "canceled",
+          amount_received: 0,
+        },
+      }, "failed"],
+    ] as const
   ) {
-    equal(
-      (await handle(
-        await request(type, { ...checkout, status, payment_status: "unpaid" }),
-      )).status,
-      200,
-    );
+    const { handle, calls, stripeCalls } = fixture(apiSession, "closed");
+    equal((await handle(await request(event, snapshot))).status, 200);
+    equal(stripeCalls(), 1);
+    equal(calls.length, 1);
+    equal(calls[0].p_state, state);
+    equal(calls[0].p_payment_intent_id, null);
+    equal(calls[0].p_price_id, "price_Synthetic");
+    equal(calls[0].p_session_expires_at, checkout.expires_at);
   }
-  equal(calls[0].p_state, "expired");
-  equal(calls[1].p_state, "failed");
-  equal(calls[1].p_payment_intent_id, null);
-  equal(stripeCalls(), 0);
+});
+
+Deno.test("retains processing, retryable and now-paid sessions after a delayed failure event", async () => {
+  for (const status of ["processing", "requires_payment_method", "succeeded"]) {
+    const { handle, calls } = fixture({
+      ...paid,
+      payment_status: status === "succeeded" ? "paid" : "unpaid",
+      payment_intent: { ...paid.payment_intent, status },
+    });
+    const response = await handle(
+      await request("checkout.session.async_payment_failed", {
+        ...checkout,
+        payment_status: "unpaid",
+      }),
+    );
+    equal(response.status, 200);
+    equal((await response.json()).outcome, "retained_for_reconciliation");
+    equal(calls.length, 0);
+  }
 });
 
 Deno.test("environment, Stripe amount and Stripe intent mismatches never call RPC", async () => {
