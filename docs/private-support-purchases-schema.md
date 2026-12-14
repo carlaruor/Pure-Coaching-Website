@@ -27,7 +27,7 @@ The separate optional questionnaire currently contains who the sessions are for,
 `public.private_support_purchases` contains:
 
 - generated UUID identity plus creation and automatically maintained update timestamps;
-- purchaser contact details;
+- purchaser contact details and nullable participant identity fields;
 - package name, session count, integer amount in cents and three-letter currency (default `AUD`);
 - payment state and nullable unique Stripe Checkout Session and Payment Intent identifiers;
 - payment confirmation timestamp with state consistency checks;
@@ -38,6 +38,40 @@ Allowed payment states are `pending`, `processing`, `paid`, `failed`, `cancelled
 
 The table has indexes for creation time, payment workflow, purchaser email, paid purchases awaiting questionnaires, and retryable failed emails. Nullable Stripe identifiers are protected by unique constraints.
 
+## Participant identity
+
+Migration `20261214000000_private_support_purchase_participant_identity.sql`
+adds `purchaser_is_participant` (boolean), `participant_first_name` (text) and
+`participant_last_name` (text). There are no defaults or backfill. Existing
+rows and purchases made with the current checkout flow retain three NULLs.
+
+A known identity requires an explicit boolean and both names. Each name
+must contain a non-whitespace character and be 1–100 characters after
+trimming surrounding spaces. When the flag is true, both stored participant
+names must exactly match the stored purchaser names. When the flag is false,
+both participant names are still required. Different people can share names.
+The constraint also applies when purchaser names are edited.
+
+### Future checkout and reconciliation work
+
+- Extend checkout payload validation and canonical hashing to include the
+  relationship and names. For a self-purchase, derive the names from the
+  validated purchaser details. For another participant, validate both names.
+  Keep the original hash format for requests that omit participant identity
+  so outstanding legacy idempotent retries still resolve.
+- Store the validated identity in an explicit optional `participant` object
+  in the private draft's existing `booking_data` JSON. The claim RPC already
+  persists this JSON and can carry the additional object. Keep participant
+  identity out of the Stripe request, metadata and logs.
+- Update the reconciliation RPC to map the draft's validated identity to the
+  three purchase columns within the existing atomic purchase write. Map
+  drafts without identity to three NULLs. Keep handling duplicate payments
+  through the existing reconciliation path. The current RPC only copies
+  purchaser details and booking preferences.
+- Keep purchase notifications and questionnaire answers separate from
+  participant identity. Adding the columns does not change notification
+  payloads or grant browser access to the new fields.
+
 ## Security
 
 Row Level Security is enabled. `public`, `anon` and `authenticated` receive no table privileges; `service_role` is the only application role granted table access. No permissive RLS policies are created. Future Stripe webhook, purchase and questionnaire code must run in trusted server-side functions and must never expose the service-role credential to the browser.
@@ -46,7 +80,11 @@ The schema stores Stripe references only. It must never store card numbers, secu
 
 ## Manual review and application
 
-This migration is not executed automatically by the website. Before applying it:
+For the additive participant identity migration, apply it after the existing
+purchase migrations. Check that the pre-existing rows retain three NULLs
+and that reconciliation and notification regression tests still pass.
+
+For the original purchase table migration on a fresh project:
 
 1. Review the package catalogue, payment states and retention requirements with the business.
 2. Confirm the preceding migrations have created the `private` schema and that `gen_random_uuid()` is available in the Supabase project.

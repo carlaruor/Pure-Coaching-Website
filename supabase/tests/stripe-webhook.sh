@@ -245,3 +245,79 @@ assert_result "update private.private_support_payment_ownership set expires_at =
   set role service_role; $read_status is null" t
 assert_result "set role service_role; $register" ""
 echo "Payment confirmation database tests passed"
+
+# Verify the additive columns against existing paid and notified purchases.
+before_identity=$("${db[@]}" -c "select md5(jsonb_agg(to_jsonb(p) order by id)::text) from public.private_support_purchases p")
+"${db[@]}" -f supabase/migrations/20261214000000_private_support_purchase_participant_identity.sql
+assert_result "select md5(jsonb_agg(to_jsonb(p) - array[
+  'purchaser_is_participant', 'participant_first_name', 'participant_last_name'
+] order by id)::text) from public.private_support_purchases p" "$before_identity"
+assert_result "select count(*) from public.private_support_purchases where
+  purchaser_is_participant is not null or participant_first_name is not null or participant_last_name is not null" 0
+assert_result "select relrowsecurity from pg_class where oid = 'public.private_support_purchases'::regclass" t
+assert_result "select has_column_privilege('anon', 'public.private_support_purchases', 'participant_first_name', 'select')" f
+assert_result "select has_column_privilege('authenticated', 'public.private_support_purchases', 'participant_first_name', 'update')" f
+
+# A checkout draft with no participant details still reconciles and can notify.
+assert_result "set role service_role; select test_claim(10, false)->>'outcome'" claimed
+assert_result "set role service_role; select public.finalize_private_support_checkout_draft(
+  opaque_reference, payload_hash, 'cs_test_Identity10', 'https://checkout.stripe.com/synthetic',
+  stripe_request_expires_at) from private.private_support_checkout_drafts
+  where client_request_id = md5('claim10')::uuid" t
+reconcile_identity="select public.reconcile_private_support_checkout(
+  opaque_reference, 'cs_test_Identity10', 'pi_Identity10', 'price_Synthetic', 75000,
+  'AUD', false, 1800000000, 'paid')
+  from private.private_support_checkout_drafts where client_request_id = md5('claim10')::uuid"
+assert_result "set role service_role; $reconcile_identity" completed
+assert_result "set role service_role; $reconcile_identity" duplicate
+assert_result "select count(*) from public.private_support_purchases
+  where stripe_checkout_session_id = 'cs_test_Identity10' and payment_status = 'paid'
+    and purchaser_is_participant is null and participant_first_name is null and participant_last_name is null" 1
+assert_result "set role service_role; select public.claim_private_support_purchase_notification(
+  false, 'cs_test_Identity10')->>'attempt'" 1
+
+"${db[@]}" <<'SQL'
+set role service_role;
+do $$
+declare
+  candidate record;
+  failed_constraint text;
+begin
+  for candidate in
+    select * from (values
+      (null::boolean, 'Synthetic', 'Tester'),
+      (true, null, null),
+      (false, 'Other', null),
+      (false, null, 'Person'),
+      (false, E'\t', 'Person'),
+      (false, 'Other', repeat('s', 101)),
+      (true, 'synthetic', 'Tester'),
+      (true, 'Synthetic', 'Different')
+    ) as invalid(flag, first_name, last_name)
+  loop
+    begin
+      update public.private_support_purchases
+        set purchaser_is_participant = candidate.flag,
+            participant_first_name = candidate.first_name,
+            participant_last_name = candidate.last_name
+        where stripe_checkout_session_id = 'cs_test_Identity10';
+      raise exception 'Accepted inconsistent participant identity';
+    exception when check_violation then
+      get stacked diagnostics failed_constraint = constraint_name;
+      if failed_constraint <> 'private_support_purchases_participant_identity_consistent' then
+        raise;
+      end if;
+    end;
+  end loop;
+end;
+$$;
+SQL
+assert_result "set role service_role; update public.private_support_purchases
+  set purchaser_is_participant = true, participant_first_name = purchaser_first_name,
+      participant_last_name = purchaser_last_name
+  where stripe_checkout_session_id = 'cs_test_Identity10' returning purchaser_is_participant" t
+assert_result "set role service_role; update public.private_support_purchases
+  set purchaser_is_participant = false, participant_first_name = 'Other',
+      participant_last_name = 'Person'
+  where stripe_checkout_session_id = 'cs_test_Identity10' returning participant_first_name" Other
+echo "Purchase participant identity database tests passed"
