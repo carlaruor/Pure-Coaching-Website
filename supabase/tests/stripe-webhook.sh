@@ -217,3 +217,31 @@ assert_result "update public.private_support_purchases
   set role service_role;
   select public.claim_private_support_purchase_notification(false, 'cs_test_Synthetic5') is null" t
 echo "Purchase notification database tests passed"
+
+"${db[@]}" -f supabase/migrations/20261213010000_private_support_payment_confirmation.sql
+assert_result "select has_function_privilege('anon', 'public.read_private_support_payment_confirmation(text,text,boolean)', 'execute')" f
+assert_result "select has_function_privilege('authenticated', 'public.register_private_support_payment_ownership(uuid,text,text,boolean)', 'execute')" f
+register="select public.register_private_support_payment_ownership(
+  opaque_reference, payload_hash, repeat(chr(99), 64), false)
+  from private.private_support_checkout_drafts where client_request_id = md5('claim9')::uuid"
+read_status="select public.read_private_support_payment_confirmation('cs_test_Bound', repeat(chr(99), 64), false)"
+assert_result "set role service_role; $read_status is null" t
+assert_result "set role service_role; $register" cs_test_Bound
+assert_result "set role service_role; $register" cs_test_Bound
+assert_result "set role service_role; ${register/99/100}" ""
+assert_result "set role service_role; $read_status ->>'state'" pending
+assert_result "set role service_role; ${read_status/cs_test_Bound/cs_test_Synthetic1} is null" t
+assert_result "set role service_role; ${read_status/99/100} is null" t
+assert_result "set role service_role; ${read_status/false/true} is null" t
+assert_result "set role service_role; select public.reconcile_private_support_checkout(
+  opaque_reference, 'cs_test_Bound', 'pi_Confirmation9', 'price_Synthetic', 75000,
+  'AUD', false, 1800000000, 'paid')
+  from private.private_support_checkout_drafts where client_request_id = md5('claim9')::uuid" completed
+assert_result "set role service_role; $read_status ->>'state'" confirmed
+assert_result "set role service_role; $read_status ->>'supportHours'" 15
+assert_result "set role service_role; $read_status ->>'amountCents'" 75000
+assert_result "set role service_role; select count(*) from jsonb_object_keys(($read_status))" 6
+assert_result "update private.private_support_payment_ownership set expires_at = now() - interval '1 second';
+  set role service_role; $read_status is null" t
+assert_result "set role service_role; $register" ""
+echo "Payment confirmation database tests passed"

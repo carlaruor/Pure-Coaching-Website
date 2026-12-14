@@ -18,11 +18,12 @@ The function retrieves the configured Price from Stripe and verifies that it is 
 
 ## Request contract
 
-The future frontend may send only JSON matching this shape:
+A checkout client sends JSON matching this shape. Generate an independent random 32-byte lowercase hex `ownershipNonce` with each new request and preserve it along with the UUID on retries. It is required in live mode. Existing restricted Sandbox clients can omit it.
 
 ```json
 {
   "clientRequestId": "client-generated-random-uuid-v4",
+  "ownershipNonce": "client-generated-random-64-character-lowercase-hex",
   "packageKey": "5-sessions",
   "purchaser": {
     "firstName": "Synthetic",
@@ -57,6 +58,69 @@ runbook](private-support-stripe-webhook-deployment.md) describes the required
 v3 claim RPC, the compatible checkout function deployment order and current
 cleanup policy.
 
+## Payment confirmation handoff
+
+`private-payment-session.js` exports `newCheckoutIdentity()` and
+`createOwnedCheckout(payload, { testerToken })`. A controlled same-origin
+checkout client should generate the identity once, supply the current
+Turnstile token and synthetic booking, and navigate the same tab to the
+returned URL with `location.assign(url)`. Generate a new identity only for a
+new checkout. The helper stores only the Stripe Session ID and ownership
+credential in tab-scoped session storage before returning the redirect URL.
+Keep checkout initiation and the success page on the same origin and in the
+same tab. The public booking UI remains disabled.
+
+The checkout response includes `sessionId` and `ownershipCredential`.
+Checkout derives the same signed credential on a retry of the same request.
+Supabase stores only its SHA-256 hash, attached to the draft and its bound
+Stripe session, with a 48-hour expiry from first issuance. This expiry does
+not restart on retries. Keep the server signing secret stable while old
+checkout attempts may be retried. A rotation prevents reissuing an
+outstanding credential from checkout, but already stored credentials remain
+valid until their own expiry.
+
+For a new environment, apply the checkout draft migrations, payment
+reconciliation migration, purchase notification migration and then
+`20261213010000_private_support_payment_confirmation.sql`. Also apply the
+existing form rate-limit migration before deploying the verification
+function. For an environment with reconciliation and notifications already
+installed, only the new payment confirmation migration is required. Review
+`supabase migration list --linked` and `supabase db push --linked --dry-run`
+before applying any pending migrations.
+
+1. Configure `PRIVATE_CHECKOUT_OWNERSHIP_SECRET` as 32 cryptographically random
+   bytes encoded as 64 lowercase hex characters in the server environment.
+   Reuse `ALLOWED_ORIGINS`, `STRIPE_CHECKOUT_ENVIRONMENT` and `RATE_LIMIT_SALT`.
+   Supabase supplies `SUPABASE_URL` and `SUPABASE_SECRET_KEYS`. The verifier
+   does not need a Stripe API key. Keep `PRIVATE_CHECKOUT_ENABLED=false`
+   throughout deployment.
+2. For `verify-private-support-payment`, use **Edge Functions → Deploy a new
+   function → Via Editor** in the Supabase Dashboard and name the function
+   exactly `verify-private-support-payment`. Paste only
+   [its self-contained index.ts](../supabase/functions/verify-private-support-payment/index.ts)
+   and disable gateway JWT verification in **Details**. The endpoint
+   authenticates the checkout ownership credential itself.
+3. Deploy the matching `create-checkout-session` revision after the migration
+   is present. This function retains its existing CLI bundling path.
+   Use the production or approved Sandbox origin’s
+   `/payment-success.html?session_id={CHECKOUT_SESSION_ID}` as its success
+   URL. Existing Stripe sessions retain the redirect configured when created.
+   Keep public checkout disabled.
+4. In an explicitly authorised controlled Sandbox check, use the same-tab
+   checkout helper. Verify pending-to-confirmed status after the webhook
+   commits, refresh with the clean address bar, and confirm that a fresh tab
+   or an incorrect proof cannot read the purchase. Confirm that the
+   questionnaire button remains disabled.
+
+The verifier uses strict origin checks, separate rate buckets keyed by
+environment and trusted gateway IP (or a bounded shared fallback), and
+returns no purchaser details. Payment state comes from the persisted purchase
+or a verified terminal draft. A local expiry or missing terminal event leaves
+the status pending. A proof expired after 48 hours, another device, or lost tab
+storage requires support assistance. No customer-facing recovery link is
+introduced here. A cancelled/refunded persisted state does not display a
+successful payment.
+
 ## Required Edge Function configuration
 
 Configure secrets in the intended Supabase project without writing values to the repository:
@@ -65,6 +129,7 @@ Configure secrets in the intended Supabase project without writing values to the
 - `TURNSTILE_SECRET_KEY`: existing private Turnstile secret.
 - `RATE_LIMIT_SALT`: existing random server-side salt.
 - `SUPABASE_SECRET_KEYS`: Supabase-injected secret-key JSON used by the existing function pattern.
+- `PRIVATE_CHECKOUT_OWNERSHIP_SECRET`: server-only 64 lowercase hex characters.
 - `PRIVATE_CHECKOUT_ENABLED`: keep `false` until sandbox review is complete.
 - `STRIPE_CHECKOUT_ENVIRONMENT`: `test` for sandbox review; later `live` only after webhook approval.
 - `PRIVATE_CHECKOUT_TESTER_TOKEN`: at least 32 random bytes, stored only as an Edge Function secret and supplied out-of-band to authorised sandbox testers. Never place it in frontend code.
@@ -84,7 +149,7 @@ In test mode, the function also requires the server-only tester token in the `X-
 This branch does not deploy the function or enable checkout. After review and explicit approval:
 
 1. Create three one-time Stripe **test-mode** Prices in AUD for exactly 25000, 50000 and 75000 cents.
-2. Apply the checkout and reconciliation migrations in the order listed in the webhook runbook for the intended Supabase project.
+2. Apply the checkout, reconciliation and payment confirmation migrations in the order documented above for the intended Supabase project.
 3. Confirm the draft table is in the non-exposed `private` schema and browser roles cannot execute any checkout-draft RPC.
 4. Configure only test-mode Stripe secrets, a high-entropy tester token, trusted staging URLs and `PRIVATE_CHECKOUT_ENABLED=false`.
 5. Deploy with `supabase functions deploy create-checkout-session --no-verify-jwt`. JWT verification is disabled because the public endpoint uses strict origin checks, Turnstile, rate limits and server-side validation.
@@ -98,7 +163,7 @@ Do not connect or enable the public booking button during this procedure.
 ## Security and launch blockers
 
 - A signed Stripe webhook and replay-safe payment verification are mandatory before real payments or purchase fulfilment.
-- The success page must not claim a verified purchase until it obtains server-verified payment state from the webhook flow.
+- The success page requires a matching ownership proof and a paid purchase persisted by the webhook.
 - Stripe test and live keys, Prices and redirect URLs must remain isolated. The function rejects a key or Price whose mode does not match `STRIPE_CHECKOUT_ENVIRONMENT`.
 - Trusted proxy behaviour for `cf-connecting-ip` should be confirmed in the deployed Supabase environment. If unavailable, the email limit still applies and no shared fallback IP bucket is created.
 - Turnstile hostname/action validation requires the future widget to issue tokens for `private_checkout`.

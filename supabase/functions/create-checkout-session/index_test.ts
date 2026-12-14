@@ -58,6 +58,7 @@ function environment(
 ): (name: string) => string | undefined {
   const values: Record<string, string> = {
     ALLOWED_ORIGINS: "https://example.test",
+    PRIVATE_CHECKOUT_OWNERSHIP_SECRET: "a".repeat(64),
     PRIVATE_CHECKOUT_ENABLED: "true",
     PRIVATE_CHECKOUT_SUCCESS_URL:
       "https://example.test/payment-success.html?session_id={CHECKOUT_SESSION_ID}",
@@ -146,6 +147,14 @@ function successfulRpc(
               }
               : {}),
           },
+          error: null,
+        };
+      }
+      if (name === "register_private_support_payment_ownership") {
+        return {
+          data: claimOutcome.outcome === "existing"
+            ? "cs_test_existing"
+            : "cs_test_synthetic",
           error: null,
         };
       }
@@ -413,6 +422,22 @@ Deno.test("returns an existing checkout without creating a duplicate Stripe Sess
   const response = await handler(jsonRequest(validPayload()));
   const result = await response.json();
   assert(response.status === 200 && result.reused === true);
+  const repeated = await handler(jsonRequest(validPayload()));
+  const second = await repeated.json();
+  assert(second.ownershipCredential === result.ownershipCredential);
+  assert(result.sessionId === "cs_test_existing");
+  const registrations = rpcCalls.filter((call) =>
+    call.name === "register_private_support_payment_ownership"
+  );
+  assert(registrations.length === 2);
+  assert(
+    registrations[0].args?.p_credential_hash ===
+      registrations[1].args?.p_credential_hash,
+  );
+  assert(
+    registrations[0].args?.p_credential_hash !== result.ownershipCredential,
+  );
+
   assert(checkoutCreationCount === 0);
   assert(
     rpcCalls.every((call) =>
@@ -541,6 +566,9 @@ async function verifyAmbiguousCheckoutRetry(failFinalization: boolean) {
           },
           error: null,
         };
+      }
+      if (name === "register_private_support_payment_ownership") {
+        return { data: "cs_test_synthetic", error: null };
       }
       if (name === "finalize_private_support_checkout_draft") {
         if (++finalizeAttempts === 1 && failFinalization) {

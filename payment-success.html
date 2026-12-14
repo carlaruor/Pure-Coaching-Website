@@ -4,9 +4,11 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="description" content="Pure Coaching Private Support payment status.">
+    <meta name="referrer" content="no-referrer">
     <title>Payment Status | Pure Coaching Cairns</title>
     <link rel="stylesheet" href="style.css?v=private-purchase-flow">
     <script src="script.js" defer></script>
+    <script type="module" src="payment-success.js"></script>
   </head>
   <body class="page-payment-result">
     <header class="site-header" data-header>
@@ -20,26 +22,37 @@
 
     <main class="purchase-result">
       <div class="container purchase-result__inner">
-        <section class="purchase-result__card purchase-result__unavailable" aria-labelledby="payment-unavailable-title" data-payment-unavailable>
+        <section class="purchase-result__card" aria-labelledby="payment-status-title" data-payment-status>
           <span class="purchase-result__icon purchase-result__icon--pending" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 7v5l3 2"></path><circle cx="12" cy="12" r="9"></circle></svg></span>
           <p class="section-eyebrow">Private Support payment</p>
-          <h1 id="payment-unavailable-title">Online payment is not available yet.</h1>
-          <p>This page will display a purchase confirmation only after a future payment system has securely verified a successful payment. No payment has been taken and no confirmation email has been sent.</p>
-          <a class="button button--primary" href="private-support.html#private-packages">Return to Private Support</a>
+          <div class="purchase-result__status" role="status" aria-live="polite" aria-atomic="true">
+            <h1 id="payment-status-title">Private Support payment status</h1>
+            <p data-payment-message>Return from Stripe Checkout in the same browser tab to check your payment.</p>
+          </div>
+          <div class="purchase-result__actions">
+            <button class="button button--primary" type="button" data-payment-retry hidden>Check Payment Status</button>
+            <a class="button button--secondary" href="contact.html">Contact Us</a>
+          </div>
         </section>
 
-        <!-- A future backend must render this section only after verifying the Stripe Checkout session. -->
         <section class="purchase-result__card" aria-labelledby="payment-success-title" data-payment-success hidden>
           <span class="purchase-result__icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m7 12 3 3 7-7"></path><circle cx="12" cy="12" r="9"></circle></svg></span>
           <p class="section-eyebrow">Private Support</p>
-          <h1 id="payment-success-title">Payment successful!</h1>
-          <p>Thank you for choosing Pure Coaching. Your package purchase has been confirmed.</p>
+          <h1 id="payment-success-title" tabindex="-1">Payment successful!</h1>
+          <p>Thank you for choosing Pure Coaching.</p>
+          <dl class="purchase-result__summary" aria-label="Purchase summary">
+            <div><dt>Package</dt><dd data-payment-package></dd></div>
+            <div><dt>Support hours</dt><dd data-payment-hours></dd></div>
+            <div><dt>Total paid</dt><dd data-payment-total></dd></div>
+          </dl>
+          <p>Our team will be in touch to arrange your support sessions.</p>
           <div class="purchase-result__next">
-            <h2>Help us get to know you.</h2>
-            <p>Our team will be in touch with you shortly to organise your sessions. In the meantime, we'd love to learn a little more about you, your interests and your goals so we can make your Pure Coaching experience as personalised and meaningful as possible.</p>
-            <a class="button button--primary" href="private-support-questionnaire.html">Tell Us More About You</a>
-            <p class="purchase-result__supporting">You can also complete this later. We'll send you a link by email.</p>
+            <h2>Tell us more about you</h2>
+            <p>This optional questionnaire helps us get to know your interests, goals and preferences so we can personalise your support.</p>
+            <button class="button button--primary" type="button" disabled aria-describedby="payment-questionnaire-note">Complete Questionnaire</button>
+            <p class="purchase-result__supporting" id="payment-questionnaire-note">The questionnaire is currently unavailable.</p>
           </div>
+          <a class="button button--secondary" href="index.html">Return to Homepage</a>
         </section>
       </div>
     </main>

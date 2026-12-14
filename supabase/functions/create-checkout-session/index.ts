@@ -761,24 +761,64 @@ async function failDraft(
   }
 }
 
-function checkoutClaimResponse(
+async function ownedCheckoutResponse(
   origin: string,
-  claim: CheckoutClaim,
-): Response | null {
-  if (claim.outcome === "existing") {
-    if (
-      typeof claim.checkoutUrl !== "string" ||
-      typeof claim.sessionExpiresAt !== "string"
-    ) {
-      throw new Error("Stored Checkout Session is incomplete");
-    }
-    return jsonResponse(origin, 200, {
-      ok: true,
-      checkoutUrl: claim.checkoutUrl,
-      expiresAt: claim.sessionExpiresAt,
-      reused: true,
-    });
+  supabase: CheckoutRpcClient,
+  reference: string,
+  payloadHash: string,
+  environment: StripeEnvironment,
+  ownershipSecret: string,
+  checkoutUrl: string,
+  expiresAt: string,
+  reused: boolean,
+): Promise<Response> {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(ownershipSecret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = new Uint8Array(
+    await crypto.subtle.sign(
+      "HMAC",
+      key,
+      encoder.encode(
+        `private-payment/v1/${environment}/${reference}/${payloadHash}`,
+      ),
+    ),
+  );
+  const ownershipCredential = Array.from(
+    signature,
+    (byte) => byte.toString(16).padStart(2, "0"),
+  ).join("");
+  const proof = await supabase.rpc(
+    "register_private_support_payment_ownership",
+    {
+      p_reference: reference,
+      p_payload_hash: payloadHash,
+      p_credential_hash: await sha256(ownershipCredential),
+      p_livemode: environment === "live",
+    },
+  );
+  if (
+    proof.error || typeof proof.data !== "string" ||
+    !new RegExp(`^cs_${environment}_[A-Za-z0-9]+$`).test(proof.data)
+  ) {
+    throw new Error("Checkout ownership could not be registered");
   }
+  return jsonResponse(origin, 200, {
+    ok: true,
+    checkoutUrl,
+    expiresAt,
+    reused,
+    sessionId: proof.data,
+    ownershipCredential,
+  });
+}
+
+function checkClaimOutcome(claim: CheckoutClaim): void {
   if (claim.outcome === "in_progress") {
     throw new RequestError(
       409,
@@ -804,10 +844,12 @@ function checkoutClaimResponse(
       "Please start a new checkout request.",
     );
   }
-  if (claim.outcome !== "claimed" || typeof claim.reference !== "string") {
+  if (
+    (claim.outcome !== "claimed" && claim.outcome !== "existing") ||
+    typeof claim.reference !== "string"
+  ) {
     throw new Error("Unexpected checkout draft state");
   }
-  return null;
 }
 
 async function createStripeCheckoutSession(
@@ -1012,11 +1054,30 @@ export function createCheckoutHandler(
       await verifyTurnstile(turnstileToken, request, origin, env, fetcher);
       await enforceRateLimits(supabase, request, booking.purchaser.email, env);
 
+      const nonce = source.ownershipNonce;
+      if (
+        (environment === "live" || nonce !== undefined) &&
+        (typeof nonce !== "string" || !/^[a-f0-9]{64}$/.test(nonce))
+      ) {
+        throw new RequestError(
+          400,
+          "INVALID_FIELD",
+          "The checkout ownership nonce is invalid.",
+        );
+      }
+      const ownershipSecret = requiredEnv(
+        "PRIVATE_CHECKOUT_OWNERSHIP_SECRET",
+        env,
+      );
+      if (!/^[a-f0-9]{64}$/.test(ownershipSecret)) {
+        throw new Error("Invalid checkout ownership secret");
+      }
       const canonicalPayload = JSON.stringify({
         clientRequestId: booking.clientRequestId,
         packageKey: booking.packageKey,
         purchaser: booking.purchaser,
         booking: booking.booking,
+        ...(nonce === undefined ? {} : { ownershipNonce: nonce }),
       });
       const payloadHash = await sha256(canonicalPayload);
       const requestNow = now();
@@ -1039,9 +1100,27 @@ export function createCheckoutHandler(
         requestExpiresAt,
         environment,
       );
-      const existingResponse = checkoutClaimResponse(origin, claim);
-      if (existingResponse) return existingResponse;
+      checkClaimOutcome(claim);
       const reference = claim.reference as string;
+      if (claim.outcome === "existing") {
+        if (
+          typeof claim.checkoutUrl !== "string" ||
+          typeof claim.sessionExpiresAt !== "string"
+        ) {
+          throw new Error("Stored Checkout Session is incomplete");
+        }
+        return await ownedCheckoutResponse(
+          origin,
+          supabase,
+          reference,
+          payloadHash,
+          environment,
+          ownershipSecret,
+          claim.checkoutUrl,
+          claim.sessionExpiresAt,
+          true,
+        );
+      }
       const stripeRequest = parsePersistedStripeRequest(
         claim,
         booking,
@@ -1099,12 +1178,17 @@ export function createCheckoutHandler(
         session.url,
         session.expiresAt,
       );
-      return jsonResponse(origin, 200, {
-        ok: true,
-        checkoutUrl: session.url,
-        expiresAt: session.expiresAt,
-        reused: false,
-      });
+      return await ownedCheckoutResponse(
+        origin,
+        supabase,
+        reference,
+        payloadHash,
+        environment,
+        ownershipSecret,
+        session.url,
+        session.expiresAt,
+        false,
+      );
     } catch (error) {
       if (error instanceof RequestError) {
         return jsonResponse(origin, error.status, {
