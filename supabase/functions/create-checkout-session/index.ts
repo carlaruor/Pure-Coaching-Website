@@ -35,6 +35,7 @@ export type ValidatedBooking = {
     email: string;
     phone: string;
   };
+  participant: { isPurchaser: boolean; firstName: string; lastName: string };
   booking: {
     days: string[];
     time: string;
@@ -62,6 +63,7 @@ type CheckoutClaim = {
   claimCount?: number;
   stripeRequestData?: unknown;
   requestExpiresAt?: string;
+  usesLegacyHash?: boolean;
 };
 
 type PersistedStripeRequest = {
@@ -316,6 +318,37 @@ export function validateBookingPayload(input: unknown): ValidatedBooking {
     );
   }
 
+  const isPurchaser = source.purchaserIsParticipant;
+  if (typeof isPurchaser !== "boolean") {
+    throw new RequestError(
+      400,
+      "INVALID_FIELD",
+      "Specify whether the purchaser is the participant.",
+    );
+  }
+  let participant = { isPurchaser, firstName, lastName };
+  if (!isPurchaser) {
+    participant = {
+      isPurchaser,
+      firstName: textField(source, "participantFirstName", 100, true),
+      lastName: textField(source, "participantLastName", 100, true),
+    };
+  } else if (
+    Object.hasOwn(source, "participantFirstName") ||
+    Object.hasOwn(source, "participantLastName")
+  ) {
+    if (
+      textField(source, "participantFirstName", 100, true) !== firstName ||
+      textField(source, "participantLastName", 100, true) !== lastName
+    ) {
+      throw new RequestError(
+        400,
+        "INVALID_FIELD",
+        "Participant names must match the purchaser for a self-purchase.",
+      );
+    }
+  }
+
   const bookingSource = asObject(source.booking, "booking information");
   if (
     !Array.isArray(bookingSource.days) || !bookingSource.days.length ||
@@ -362,6 +395,7 @@ export function validateBookingPayload(input: unknown): ValidatedBooking {
     clientRequestId,
     packageKey,
     purchaser: { firstName, lastName, email, phone },
+    participant,
     booking: { days: [...days], time, notes: notesField(bookingSource) },
   };
 }
@@ -640,14 +674,20 @@ async function claimDraft(
   booking: ValidatedBooking,
   selectedPackage: PackageDefinition,
   payloadHash: string,
+  legacyPayloadHash: string,
   stripeRequestData: PersistedStripeRequest,
   requestExpiresAt: Date,
   environment: StripeEnvironment,
 ): Promise<CheckoutClaim> {
-  const result = await supabase.rpc("claim_private_support_checkout_draft_v3", {
+  const result = await supabase.rpc("claim_private_support_checkout_draft_v4", {
     p_client_request_id: booking.clientRequestId,
     p_payload_hash: payloadHash,
-    p_booking_data: { purchaser: booking.purchaser, booking: booking.booking },
+    p_legacy_payload_hash: legacyPayloadHash,
+    p_booking_data: {
+      purchaser: booking.purchaser,
+      participant: booking.participant,
+      booking: booking.booking,
+    },
     p_package_key: selectedPackage.key,
     p_package_name: selectedPackage.name,
     p_session_count: selectedPackage.sessions,
@@ -1072,14 +1112,18 @@ export function createCheckoutHandler(
       if (!/^[a-f0-9]{64}$/.test(ownershipSecret)) {
         throw new Error("Invalid checkout ownership secret");
       }
-      const canonicalPayload = JSON.stringify({
+      const canonicalPayload = {
         clientRequestId: booking.clientRequestId,
         packageKey: booking.packageKey,
         purchaser: booking.purchaser,
         booking: booking.booking,
         ...(nonce === undefined ? {} : { ownershipNonce: nonce }),
-      });
-      const payloadHash = await sha256(canonicalPayload);
+      };
+      const legacyPayloadHash = await sha256(JSON.stringify(canonicalPayload));
+      const participantPayloadHash = await sha256(JSON.stringify({
+        ...canonicalPayload,
+        participant: booking.participant,
+      }));
       const requestNow = now();
       const requestExpiresAt = new Date(
         requestNow.getTime() + SESSION_LIFETIME_SECONDS * 1000,
@@ -1095,12 +1139,16 @@ export function createCheckoutHandler(
         supabase,
         booking,
         selectedPackage,
-        payloadHash,
+        participantPayloadHash,
+        legacyPayloadHash,
         candidateStripeRequest,
         requestExpiresAt,
         environment,
       );
       checkClaimOutcome(claim);
+      const payloadHash = claim.usesLegacyHash === true
+        ? legacyPayloadHash
+        : participantPayloadHash;
       const reference = claim.reference as string;
       if (claim.outcome === "existing") {
         if (

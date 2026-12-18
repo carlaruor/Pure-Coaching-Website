@@ -43,7 +43,7 @@ The table has indexes for creation time, payment workflow, purchaser email, paid
 Migration `20261214000000_private_support_purchase_participant_identity.sql`
 adds `purchaser_is_participant` (boolean), `participant_first_name` (text) and
 `participant_last_name` (text). There are no defaults or backfill. Existing
-rows and purchases made with the current checkout flow retain three NULLs.
+rows retain three NULLs. Reconciliation also leaves legacy drafts with no participant identity as three NULLs.
 
 A known identity requires an explicit boolean and both names. Each name
 must contain a non-whitespace character and be 1–100 characters after
@@ -52,25 +52,27 @@ names must exactly match the stored purchaser names. When the flag is false,
 both participant names are still required. Different people can share names.
 The constraint also applies when purchaser names are edited.
 
-### Future checkout and reconciliation work
+### Checkout and reconciliation
 
-- Extend checkout payload validation and canonical hashing to include the
-  relationship and names. For a self-purchase, derive the names from the
-  validated purchaser details. For another participant, validate both names.
-  Keep the original hash format for requests that omit participant identity
-  so outstanding legacy idempotent retries still resolve.
-- Store the validated identity in an explicit optional `participant` object
-  in the private draft's existing `booking_data` JSON. The claim RPC already
-  persists this JSON and can carry the additional object. Keep participant
-  identity out of the Stripe request, metadata and logs.
-- Update the reconciliation RPC to map the draft's validated identity to the
-  three purchase columns within the existing atomic purchase write. Map
-  drafts without identity to three NULLs. Keep handling duplicate payments
-  through the existing reconciliation path. The current RPC only copies
-  purchaser details and booking preferences.
-- Keep purchase notifications and questionnaire answers separate from
-  participant identity. Adding the columns does not change notification
-  payloads or grant browser access to the new fields.
+Migration `20261218000000_propagate_private_support_participant_identity.sql`
+adds the participant constraint to the private draft JSON, introduces claim
+RPC v4 and updates reconciliation in place. Checkout hashes the validated
+participant identity with the booking. The private draft stores it in
+`booking_data.participant`; the Stripe request carries the existing opaque
+reference and no participant fields.
+
+A retry with the same participant data uses the original draft. Changing
+participant details on a participant-aware request conflicts with the
+original request ID. A retry that matches the pre-participant hash can
+resume a legacy draft, preserving the original hash and ownership credential.
+Such a retry does not add participant data to that legacy draft. Only a new
+checkout request records a new participant identity.
+
+Reconciliation copies the three fields from the locked draft in the same
+transaction that creates the verified purchase. Existing purchase records,
+payment status and notification payloads retain their prior behaviour.
+The public booking form and questionnaire still need their own participant
+collection and handoff changes before public checkout can be enabled.
 
 ## Security
 

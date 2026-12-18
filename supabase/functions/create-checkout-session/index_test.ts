@@ -35,6 +35,7 @@ const CHECKOUT_REFERENCE = "523e4567-e89b-42d3-a456-426614174111";
 function validPayload(): Record<string, unknown> {
   return {
     clientRequestId: CLIENT_REQUEST_ID,
+    purchaserIsParticipant: true,
     packageKey: "5-sessions",
     purchaser: {
       firstName: "Synthetic",
@@ -136,7 +137,7 @@ function successfulRpc(
       if (name === "enforce_form_submission_rate_limit") {
         return { data: true, error: null };
       }
-      if (name === "claim_private_support_checkout_draft_v3") {
+      if (name === "claim_private_support_checkout_draft_v4") {
         return {
           data: {
             ...claimOutcome,
@@ -338,7 +339,12 @@ Deno.test("creates one Stripe Checkout Session using an opaque reference and ser
     createSupabaseClient: () => successfulRpc(rpcCalls),
   });
 
-  const response = await handler(jsonRequest(validPayload()));
+  const response = await handler(jsonRequest({
+    ...validPayload(),
+    purchaserIsParticipant: false,
+    participantFirstName: "ParticipantOnlyFirst",
+    participantLastName: "ParticipantOnlyLast",
+  }));
   const result = await response.json();
   assert(response.status === 200, JSON.stringify(result));
   assert(result.ok === true && result.reused === false);
@@ -362,13 +368,23 @@ Deno.test("creates one Stripe Checkout Session using an opaque reference and ser
   assert(body.get("customer_email") === "synthetic@example.invalid");
   assert(!String(creation.init?.body).includes("Synthetic%20Customer"));
   assert(!String(creation.init?.body).includes("25000"));
+  assert(!creation.url.includes("ParticipantOnly"));
+  assert(!String(creation.init?.body).includes("ParticipantOnly"));
+  assert(!JSON.stringify(result).includes("ParticipantOnly"));
+  const draftClaim = rpcCalls.find((call) =>
+    call.name === "claim_private_support_checkout_draft_v4"
+  );
+  const draftData = draftClaim?.args?.p_booking_data as {
+    participant?: { firstName?: string };
+  };
+  assert(draftData.participant?.firstName === "ParticipantOnlyFirst");
   assert(
     new Headers(creation.init?.headers).get("Idempotency-Key") ===
       `private-checkout/${CHECKOUT_REFERENCE}`,
   );
   assert(
     rpcCalls.filter((call) =>
-      call.name === "claim_private_support_checkout_draft_v3"
+      call.name === "claim_private_support_checkout_draft_v4"
     ).length === 1,
   );
   assert(
@@ -552,7 +568,7 @@ async function verifyAmbiguousCheckoutRetry(failFinalization: boolean) {
       if (name === "enforce_form_submission_rate_limit") {
         return { data: true, error: null };
       }
-      if (name === "claim_private_support_checkout_draft_v3") {
+      if (name === "claim_private_support_checkout_draft_v4") {
         assert(args?.p_stripe_livemode === false);
         storedRequest ??= args?.p_stripe_request_data;
         storedExpiry ??= args?.p_stripe_request_expires_at;
@@ -699,4 +715,109 @@ Deno.test("rejects a concurrent duplicate before contacting Stripe", async () =>
   const result = await response.json();
   assert(response.status === 409 && result.code === "CHECKOUT_IN_PROGRESS");
   assert(checkoutCreationCount === 0);
+});
+
+Deno.test("validates explicit, normalised and consistent participant identity", () => {
+  const self = validateBookingPayload(validPayload()).participant;
+  assert(
+    self.isPurchaser && self.firstName === "Synthetic" &&
+      self.lastName === "Customer",
+  );
+  const thirdParty = {
+    ...validPayload(),
+    purchaserIsParticipant: false,
+    participantFirstName: " Other ",
+    participantLastName: " Person ",
+  };
+  const other = validateBookingPayload(thirdParty).participant;
+  assert(
+    !other.isPurchaser && other.firstName === "Other" &&
+      other.lastName === "Person",
+  );
+  for (
+    const payload of [
+      { ...validPayload(), purchaserIsParticipant: undefined },
+      { ...validPayload(), purchaserIsParticipant: "true" },
+      { ...thirdParty, participantFirstName: undefined },
+      { ...thirdParty, participantLastName: "  " },
+      { ...thirdParty, participantLastName: "a".repeat(101) },
+      { ...thirdParty, participantFirstName: "Bad\tName" },
+      { ...thirdParty, participantFirstName: 42 },
+      { ...thirdParty, purchaserIsParticipant: true },
+      { ...validPayload(), participantFirstName: "Synthetic" },
+    ]
+  ) {
+    let rejected = false;
+    try {
+      validateBookingPayload(payload);
+    } catch {
+      rejected = true;
+    }
+    assert(rejected);
+  }
+  assert(
+    validateBookingPayload({
+      ...validPayload(),
+      participantFirstName: " Synthetic ",
+      participantLastName: "Customer",
+    }).participant.firstName === "Synthetic",
+  );
+});
+
+Deno.test("participant changes alter the claim hash; legacy retries use the stored hash for ownership", async () => {
+  const seen: Array<{ name: string; args?: Record<string, unknown> }> = [];
+  const handler = createCheckoutHandler({
+    env: environment(),
+    fetch: ((input) => {
+      assert(String(input).includes("turnstile"));
+      return Promise.resolve(
+        Response.json({
+          success: true,
+          hostname: "example.test",
+          action: "private_checkout",
+        }),
+      );
+    }) as typeof fetch,
+    createSupabaseClient: () =>
+      successfulRpc(seen, {
+        outcome: "existing",
+        reference: CHECKOUT_REFERENCE,
+        checkoutUrl: "https://checkout.stripe.com/c/pay/cs_test_existing",
+        sessionExpiresAt: "2026-11-25T04:00:00.000Z",
+        usesLegacyHash: true,
+      }),
+  });
+  for (
+    const payload of [
+      validPayload(),
+      {
+        ...validPayload(),
+        participantFirstName: " Synthetic ",
+        participantLastName: "Customer",
+      },
+      {
+        ...validPayload(),
+        purchaserIsParticipant: false,
+        participantFirstName: "Other",
+        participantLastName: "Person",
+      },
+    ]
+  ) assert((await handler(jsonRequest(payload))).status === 200);
+  const claims = seen.filter((call) =>
+    call.name === "claim_private_support_checkout_draft_v4"
+  );
+  assert(claims.length === 3);
+  assert(claims[0].args?.p_payload_hash === claims[1].args?.p_payload_hash);
+  assert(claims[0].args?.p_payload_hash !== claims[2].args?.p_payload_hash);
+  assert(
+    claims[0].args?.p_legacy_payload_hash ===
+      claims[2].args?.p_legacy_payload_hash,
+  );
+  const registration = seen.find((call) =>
+    call.name === "register_private_support_payment_ownership"
+  );
+  assert(
+    registration?.args?.p_payload_hash ===
+      claims[0].args?.p_legacy_payload_hash,
+  );
 });

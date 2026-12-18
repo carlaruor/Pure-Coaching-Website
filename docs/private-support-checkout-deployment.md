@@ -25,6 +25,7 @@ A checkout client sends JSON matching this shape. Generate an independent random
   "clientRequestId": "client-generated-random-uuid-v4",
   "ownershipNonce": "client-generated-random-64-character-lowercase-hex",
   "packageKey": "5-sessions",
+  "purchaserIsParticipant": true,
   "purchaser": {
     "firstName": "Synthetic",
     "lastName": "Customer",
@@ -42,6 +43,14 @@ A checkout client sends JSON matching this shape. Generate an independent random
 
 The body is limited to 16 KiB. The function validates and canonicalises every field before storing a draft or calling Stripe. The only Stripe metadata is an opaque server-generated checkout reference; purchaser details, availability, notes, health information and disability information must never be copied into Stripe metadata.
 
+Every request must include the boolean `purchaserIsParticipant`. For a
+self-purchase, omit participant names and the server derives them from the
+validated purchaser. For another participant, send `participantFirstName`
+and `participantLastName` at the top level. Both names are trimmed and
+validated using the same rules as purchaser names. Use a new request ID and
+ownership nonce when changing participant details. The temporary Sandbox
+tester supports both choices.
+
 ## Required migration
 
 Review and manually apply, in order:
@@ -57,6 +66,25 @@ inputs and the original session expiry. The [webhook migration and deployment
 runbook](private-support-stripe-webhook-deployment.md) describes the required
 v3 claim RPC, the compatible checkout function deployment order and current
 cleanup policy.
+
+## Participant identity rollout
+
+1. Confirm `20261214000000_private_support_purchase_participant_identity.sql`
+   is applied. With checkout disabled, apply
+   `20261218000000_propagate_private_support_participant_identity.sql`.
+   Existing Stripe sessions can continue reconciling during rollout. The
+   migration retains the v3 claim RPC for the previously deployed function
+   and grants the new v4 RPC to `service_role` only.
+2. After the migration is available to PostgREST, deploy the updated
+   `create-checkout-session` function through its existing CLI bundling path.
+   The updated function calls v4. The webhook uses the existing
+   reconciliation RPC signature and does not need redeployment for this change.
+3. Update controlled checkout clients to send the explicit participant flag
+   before issuing new requests. An upgraded client can retry a legacy request
+   with its original request ID, nonce (if used) and booking data. Its supplied
+   identity is validated, but that draft and any resulting purchase retain
+   unknown participant identity. Existing records are not backfilled.
+   Keep public checkout disabled until its booking UI supports the contract.
 
 ## Payment confirmation handoff
 

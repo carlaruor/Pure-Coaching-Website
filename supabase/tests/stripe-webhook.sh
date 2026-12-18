@@ -321,3 +321,82 @@ assert_result "set role service_role; update public.private_support_purchases
       participant_last_name = 'Person'
   where stripe_checkout_session_id = 'cs_test_Identity10' returning participant_first_name" Other
 echo "Purchase participant identity database tests passed"
+
+# Simulate a deployed v3 draft and a Stripe Session issued before identity.
+assert_result "set role service_role; select test_claim(11, false)->>'outcome'" claimed
+assert_result "set role service_role; select public.finalize_private_support_checkout_draft(
+  opaque_reference, payload_hash, 'cs_test_Participant11', 'https://checkout.stripe.com/synthetic',
+  stripe_request_expires_at) from private.private_support_checkout_drafts
+  where client_request_id = md5('claim11')::uuid" t
+"${db[@]}" -f supabase/migrations/20261218000000_propagate_private_support_participant_identity.sql
+assert_result "select has_function_privilege('authenticated', 'public.claim_private_support_checkout_draft_v4(uuid,text,text,jsonb,text,text,smallint,integer,text,text,jsonb,timestamptz,boolean)', 'execute')" f
+"${db[@]}" <<'SQL'
+create function public.test_participant_claim(n integer, hash_char text, self_purchase boolean, first_name text, last_name text)
+returns jsonb language sql security invoker as $$
+  select public.claim_private_support_checkout_draft_v4(
+    md5('claim' || n)::uuid, repeat(hash_char, 64), repeat('b', 64),
+    jsonb_build_object(
+      'purchaser', '{"firstName":"Synthetic","lastName":"Tester","email":"test@example.invalid","phone":"0400000000"}'::jsonb,
+      'participant', jsonb_build_object('isPurchaser', self_purchase, 'firstName', first_name, 'lastName', last_name),
+      'booking', '{}'::jsonb
+    ),
+    '15-sessions', '15 Sessions', 15::smallint, 75000, 'AUD', 'price_Synthetic',
+    '{"mode":"payment"}', now() + interval '1 hour', false
+  );
+$$;
+SQL
+assert_result "set role service_role; select test_participant_claim(11, 'c', true, 'Synthetic', 'Tester')->>'usesLegacyHash'" true
+assert_result "select booking_data ? 'participant' from private.private_support_checkout_drafts where client_request_id = md5('claim11')::uuid" f
+assert_result "set role service_role; select test_participant_claim(12, 'c', true, 'Synthetic', 'Tester')->>'outcome'" claimed
+assert_result "set role service_role; select test_participant_claim(12, 'c', true, 'Synthetic', 'Tester')->>'outcome'" in_progress
+assert_result "set role service_role; select test_participant_claim(12, 'd', false, 'Other', 'Person')->>'outcome'" conflict
+assert_result "set role service_role; select test_participant_claim(13, 'e', false, 'Other', 'Person')->>'outcome'" claimed
+if "${db[@]}" -c "set role service_role; select test_participant_claim(14, 'f', true, 'Other', 'Person')" >"$cluster/participant-invalid" 2>&1; then
+  echo "Expected draft participant constraint failure" >&2
+  exit 1
+fi
+grep -q 'private_support_checkout_participant_identity_consistent' "$cluster/participant-invalid"
+
+for n in 12 13; do
+  assert_result "set role service_role; select public.finalize_private_support_checkout_draft(
+    opaque_reference, payload_hash, 'cs_test_Participant$n', 'https://checkout.stripe.com/synthetic',
+    stripe_request_expires_at) from private.private_support_checkout_drafts
+    where client_request_id = md5('claim$n')::uuid" t
+done
+participant_reconcile() {
+  echo "select public.reconcile_private_support_checkout(
+    opaque_reference, 'cs_test_Participant$1', 'pi_Participant$1', 'price_Synthetic', 75000,
+    'AUD', false, 1800000000, 'paid')
+    from private.private_support_checkout_drafts where client_request_id = md5('claim$1')::uuid"
+}
+assert_result "set role service_role; $(participant_reconcile 11)" completed
+assert_result "select count(*) from public.private_support_purchases where stripe_checkout_session_id = 'cs_test_Participant11'
+  and purchaser_is_participant is null and participant_first_name is null and participant_last_name is null" 1
+
+race=$(participant_reconcile 12)
+"${db[@]}" -c "begin; set role service_role; $race; select pg_sleep(1); commit" >"$cluster/participant-first" &
+participant_pid=$!
+"${db[@]}" -c "set role service_role; $race" >"$cluster/participant-second"
+wait "$participant_pid"
+[[ "$(cat "$cluster/participant-first" "$cluster/participant-second" | sed '/^$/d' | sort)" == $'completed\nduplicate' ]]
+assert_result "select purchaser_is_participant::text || ':' || participant_first_name || ':' || participant_last_name
+  from public.private_support_purchases where stripe_checkout_session_id = 'cs_test_Participant12'" true:Synthetic:Tester
+
+"${db[@]}" -c "create trigger test_participant_reconciliation_failure before update on private.private_support_checkout_drafts
+  for each row when (new.stripe_checkout_session_id = 'cs_test_Participant13')
+  execute function private.test_checkout_update_failure()"
+if "${db[@]}" -c "set role service_role; $(participant_reconcile 13)" >"$cluster/participant-rollback" 2>&1; then
+  echo "Expected forced participant reconciliation rollback" >&2
+  exit 1
+fi
+grep -q 'Synthetic draft update failure' "$cluster/participant-rollback"
+assert_result "select count(*) from public.private_support_purchases where stripe_checkout_session_id = 'cs_test_Participant13'" 0
+assert_result "select status from private.private_support_checkout_drafts where stripe_checkout_session_id = 'cs_test_Participant13'" open
+"${db[@]}" -c "drop trigger test_participant_reconciliation_failure on private.private_support_checkout_drafts"
+assert_result "set role service_role; $(participant_reconcile 13)" completed
+assert_result "select purchaser_is_participant::text || ':' || participant_first_name || ':' || participant_last_name
+  from public.private_support_purchases where stripe_checkout_session_id = 'cs_test_Participant13'" false:Other:Person
+assert_result "set role service_role; select count(*) from jsonb_object_keys(
+  public.claim_private_support_purchase_notification(false, 'cs_test_Participant13')) key
+  where key ilike '%participant%'" 0
+echo "Participant checkout and reconciliation tests passed"
