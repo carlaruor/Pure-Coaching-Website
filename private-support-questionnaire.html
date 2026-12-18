@@ -5,8 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="description" content="Optional getting to know you questionnaire for Pure Coaching Private Support customers.">
     <title>Getting to Know You | Pure Coaching Cairns</title>
-    <link rel="stylesheet" href="style.css?v=private-purchase-flow">
+    <link rel="stylesheet" href="style.css?v=private-questionnaire-v2">
     <script src="script.js" defer></script>
+    <script src="private-support-questionnaire.js" defer></script>
   </head>
   <body class="page-private-questionnaire">
     <header class="site-header" data-header>
@@ -19,30 +20,37 @@
         <header class="private-questionnaire__header">
           <p class="section-eyebrow">Private Support</p>
           <h1>Getting to Know You</h1>
-          <p>This optional questionnaire is for customers who have already purchased a Private Support package. Share only what you are comfortable with—we'll use it to help personalise your support.</p>
+          <p>Completing this questionnaire is optional. Share only what you’re comfortable with so we can personalise the participant’s support. You can skip it for now.</p>
         </header>
 
-        <form class="private-questionnaire__form" data-private-questionnaire>
-          <!-- These values will be securely prefilled by the backend and linked to the verified purchase later. -->
-          <input type="hidden" name="purchaseReference" value="" data-purchase-reference>
-          <input type="hidden" name="purchaserReference" value="" data-purchaser-reference>
+        <section class="private-questionnaire__form" data-private-questionnaire aria-label="Optional questionnaire">
+          <p class="field-help" id="questionnaire-answer-help">Each question is optional and accepts up to 2,000 characters. To send details, answer at least one question and confirm your consent.</p>
 
-          <fieldset class="private-questionnaire__group">
-            <legend>Who are the sessions for?</legend>
-            <div class="choice-grid choice-grid--two">
-              <label class="choice"><input type="radio" name="sessionsFor" value="Myself"><span><strong>Myself</strong></span></label>
-              <label class="choice"><input type="radio" name="sessionsFor" value="Someone else"><span><strong>Someone else</strong></span></label>
-            </div>
-          </fieldset>
+          <div class="field field--full">
+            <label for="personalGoals">Personal goals</label>
+            <textarea id="personalGoals" name="personalGoals" rows="4" maxlength="2000" autocomplete="off" aria-describedby="questionnaire-answer-help" placeholder="What would the participant like to achieve through their support sessions?"></textarea>
+          </div>
+          <div class="field field--full">
+            <label for="interests">Interests and hobbies</label>
+            <textarea id="interests" name="interests" rows="4" maxlength="2000" autocomplete="off" aria-describedby="questionnaire-answer-help" placeholder="What activities, interests or hobbies does the participant enjoy?"></textarea>
+          </div>
+          <div class="field field--full">
+            <label for="supportPreferences">Support preferences</label>
+            <textarea id="supportPreferences" name="supportPreferences" rows="5" maxlength="2000" autocomplete="off" aria-describedby="questionnaire-answer-help" placeholder="Is there anything we should know to provide the best possible support?"></textarea>
+          </div>
 
-          <div class="field field--full"><label for="participantName">Participant's name <span>(if different from the purchaser)</span></label><input id="participantName" name="participantName" type="text" autocomplete="off"></div>
-          <div class="field field--full"><label for="personalGoals">Personal goals <span>(optional)</span></label><p class="field-help">What would you like to work towards through your sessions?</p><textarea id="personalGoals" name="personalGoals" rows="4"></textarea></div>
-          <div class="field field--full"><label for="interests">Interests and preferred activities <span>(optional)</span></label><p class="field-help">Tell us about activities, places or experiences you enjoy or would like to try.</p><textarea id="interests" name="interests" rows="4"></textarea></div>
-          <div class="field field--full"><label for="supportPreferences">Support preferences and anything else we should know <span>(optional)</span></label><p class="field-help">Share anything that may help us make support comfortable, meaningful and suited to you.</p><textarea id="supportPreferences" name="supportPreferences" rows="5"></textarea></div>
+          <label class="private-questionnaire__consent">
+            <input type="checkbox" name="consent" required autocomplete="off">
+            <span>I confirm that I am authorised to provide this information and have read the <a href="privacy-policy.html" target="_blank" rel="noopener noreferrer" aria-label="Privacy Policy (opens in a new tab)">Privacy Policy</a>.</span>
+          </label>
+          <p class="private-questionnaire__validation field-help" data-questionnaire-validation role="status" aria-atomic="true"></p>
 
-          <p class="private-questionnaire__notice" id="questionnaire-unavailable">Secure questionnaire submission is not connected yet. Your answers cannot be sent at this time.</p>
-          <button class="button button--primary" type="submit" aria-describedby="questionnaire-unavailable" disabled>Send Details</button>
-        </form>
+          <p class="private-questionnaire__notice" id="questionnaire-unavailable">Questionnaire submission is currently unavailable.</p>
+          <div class="private-questionnaire__actions">
+            <button class="button button--primary" type="button" aria-describedby="questionnaire-unavailable" disabled>Send Details</button>
+            <a class="button button--secondary" href="index.html">Skip for now</a>
+          </div>
+        </section>
       </div>
     </main>
 

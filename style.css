@@ -8447,26 +8447,38 @@ body.has-modal-open {
   box-shadow: var(--shadow-small);
 }
 
-.private-questionnaire__group {
-  padding: 0;
-  border: 0;
-}
-
-.private-questionnaire__group legend {
-  margin-bottom: 12px;
-  color: var(--color-navy);
-  font-size: .85rem;
-  font-weight: 800;
-  letter-spacing: .035em;
-  text-transform: uppercase;
-}
-
 .private-questionnaire__form > .field {
   margin-top: 26px;
 }
 
 .private-questionnaire__form textarea {
   resize: vertical;
+}
+
+.private-questionnaire__consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-top: 26px;
+  color: var(--color-navy);
+  cursor: pointer;
+}
+
+.private-questionnaire__consent input {
+  flex: none;
+  width: 1.2rem;
+  height: 1.2rem;
+  margin: .15em 0 0;
+  accent-color: var(--color-orange);
+}
+
+.private-questionnaire__consent a {
+  text-decoration: underline;
+  text-underline-offset: .15em;
+}
+
+.private-questionnaire__validation:empty {
+  margin: 0;
 }
 
 .private-questionnaire__notice {
@@ -8479,12 +8491,18 @@ body.has-modal-open {
   line-height: 1.55;
 }
 
-.private-questionnaire__form > .button {
-  width: 100%;
+.private-questionnaire__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
   margin-top: var(--space-md);
 }
 
-.private-questionnaire__form > .button:disabled {
+.private-questionnaire__actions > .button {
+  flex: 1 1 180px;
+}
+
+.private-questionnaire__actions > .button:disabled {
   border-color: var(--color-border-strong);
   color: var(--color-muted);
   background-color: var(--color-border);
