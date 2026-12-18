@@ -103,6 +103,10 @@ const NOTIFICATION_TO = "info@pure-coaching.com.au";
 const NOTIFICATION_TIMEOUT_MS = 10_000;
 
 type PurchaseNotification = {
+  templateVersion: 1 | 2;
+  purchaserIsParticipant?: boolean | null;
+  participantFirstName?: string | null;
+  participantLastName?: string | null;
   id: string;
   attempt: number;
   deadline: string;
@@ -136,7 +140,7 @@ function purchaseEmail(purchase: PurchaseNotification) {
   const subject = `New Private Support Purchase – ${
     purchase.packageName.replaceAll("\r", " ").replaceAll("\n", " ")
   }`;
-  const sections = [
+  const legacySections = [
     {
       title: "Purchaser Details",
       rows: [
@@ -165,6 +169,46 @@ function purchaseEmail(purchase: PurchaseNotification) {
       ],
     },
   ];
+  const participantName =
+    typeof purchase.purchaserIsParticipant === "boolean" &&
+      purchase.participantFirstName && purchase.participantLastName
+      ? `${purchase.participantFirstName} ${purchase.participantLastName}`
+      : "Participant details not provided";
+  const reference = `Purchase Reference: ${purchase.id}`;
+  const sections = purchase.templateVersion === 1 ? legacySections : [
+    {
+      title: "Payment Summary",
+      rows: [
+        ["Package name", purchase.packageName],
+        ["Support hours", String(purchase.sessionCount)],
+        [
+          "Total amount paid",
+          `${purchase.currency} ${(purchase.amountCents / 100).toFixed(2)}`,
+        ],
+      ],
+    },
+    { title: "Participant Details", rows: [["Full name", participantName]] },
+    {
+      title: "Purchaser Details",
+      rows: [
+        ["Full name", `${purchase.firstName} ${purchase.lastName}`],
+        ["Email address", purchase.email],
+        ["Phone number", purchase.phone],
+        [
+          "Purchasing for themselves",
+          purchase.purchaserIsParticipant === true
+            ? "Yes"
+            : purchase.purchaserIsParticipant === false
+            ? "No"
+            : "Not provided",
+        ],
+      ],
+    },
+    { ...legacySections[2], title: "Preferred Availability" },
+    { title: "Questionnaire", rows: [["Status", "Not yet completed"]] },
+    { title: "Purchase Reference", rows: [["Purchase UUID", purchase.id]] },
+  ];
+  const legacyReference = purchase.templateVersion === 1 ? reference : "";
   const tables = sections.map(({ title, rows }) =>
     `<h2 style="color:#1D252D;font-size:18px">${title}</h2><table style="width:100%;border-collapse:collapse;background:#f8fbfd;border:1px solid #B7DCF6">${
       rows.map(([label, value]) =>
@@ -175,17 +219,18 @@ function purchaseEmail(purchase: PurchaseNotification) {
     }</table>`
   ).join("");
   const sandbox = purchase.livemode ? "" : "Stripe Sandbox purchase";
-  const reference = `Purchase Reference: ${purchase.id}`;
   const html =
     `<!doctype html><html><body style="margin:0;background:#f4f7f9;font-family:Arial,sans-serif;color:#020A0A"><div style="max-width:680px;margin:0 auto;padding:28px 16px"><div style="height:8px;background:#FF5900;border-radius:12px 12px 0 0"></div><div style="background:#fff;padding:28px;border-radius:0 0 12px 12px"><p style="margin:0 0 8px;color:#FF5900;font-size:12px;font-weight:700;letter-spacing:.12em;text-transform:uppercase">Pure Coaching website</p><h1 style="color:#1D252D;font-size:26px">${
       escapeHtml(subject)
-    }</h1>${sandbox ? `<p>${sandbox}</p>` : ""}<p style="color:#42515c">${
-      escapeHtml(reference)
-    }</p>${tables}<p style="margin:22px 0 0;color:#5d6971;font-size:12px">This notification contains personal information. Handle it according to Pure Coaching’s privacy and retention procedures.</p></div></div></body></html>`;
+    }</h1>${sandbox ? `<p>${sandbox}</p>` : ""}${
+      legacyReference
+        ? `<p style="color:#42515c">${escapeHtml(legacyReference)}</p>`
+        : ""
+    }${tables}<p style="margin:22px 0 0;color:#5d6971;font-size:12px">This notification contains personal information. Handle it according to Pure Coaching’s privacy and retention procedures.</p></div></div></body></html>`;
   const text = [
     subject,
     sandbox,
-    reference,
+    legacyReference,
     ...sections.map(({ title, rows }) =>
       [title, ...rows.map(([label, value]) => `${label}: ${value}`)].join("\n")
     ),
@@ -228,10 +273,13 @@ export async function notifyPrivateSupportPurchase(
     };
 
     const purchase: PurchaseNotification | null = await rpc(
-      "claim_private_support_purchase_notification",
+      "claim_private_support_purchase_notification_v2",
       selector,
     );
     if (!purchase) return "not_claimed";
+    if (purchase.templateVersion !== 1 && purchase.templateVersion !== 2) {
+      return "unavailable";
+    }
     // Never call the provider after the claim lease or the conservative retry window.
     if (!(Date.parse(purchase.deadline) - now() > NOTIFICATION_TIMEOUT_MS)) {
       return "claim_expired";

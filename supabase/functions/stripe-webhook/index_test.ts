@@ -301,6 +301,7 @@ const providerId = "5cf8e134-3020-4d63-9151-32e42716b651";
 function notificationFixture(
   provider = () => Response.json({ id: providerId }),
   settle = true,
+  fields: Record<string, unknown> = {},
 ) {
   const emails: { key: string | null; body: string }[] = [];
   const finishes: Record<string, unknown>[] = [];
@@ -309,13 +310,20 @@ function notificationFixture(
   let eligible = true;
   const fetcher: typeof fetch = (input, init) => {
     const url = new URL(String(input));
-    if (url.pathname.endsWith("/claim_private_support_purchase_notification")) {
+    if (
+      url.pathname.endsWith("/claim_private_support_purchase_notification_v2")
+    ) {
       const selector = JSON.parse(String(init?.body));
       claims.push(selector);
       if (!eligible) return Promise.resolve(Response.json(null));
       eligible = false;
       return Promise.resolve(
-        Response.json({ ...purchase, attempt: ++attempt }),
+        Response.json({
+          ...purchase,
+          templateVersion: 2,
+          ...fields,
+          attempt: ++attempt,
+        }),
       );
     }
     if (
@@ -435,4 +443,97 @@ Deno.test("classifies provider failures and skips emails when no purchase was ve
   }
   equal(delivery.claims.length, 0);
   equal(delivery.emails.length, 0);
+});
+
+Deno.test("participant template renders self, third-party and unknown legacy identity without inference", async () => {
+  for (
+    const [relationship, first, last, name, answer] of [
+      [
+        true,
+        "Synthetic <img>",
+        "Tester",
+        "Synthetic &lt;img&gt; Tester",
+        "Yes",
+      ],
+      [
+        false,
+        "Other <b>",
+        "Person & Family",
+        "Other &lt;b&gt; Person &amp; Family",
+        "No",
+      ],
+      [null, null, null, "Participant details not provided", "Not provided"],
+    ] as const
+  ) {
+    const delivery = notificationFixture(undefined, true, {
+      purchaserIsParticipant: relationship,
+      participantFirstName: first,
+      participantLastName: last,
+    });
+    equal(await delivery.retry(), "sent");
+    const message = JSON.parse(delivery.emails[0].body);
+    let position = -1;
+    for (
+      const heading of [
+        "Payment Summary",
+        "Participant Details",
+        "Purchaser Details",
+        "Preferred Availability",
+        "Questionnaire",
+        "Purchase Reference",
+      ]
+    ) {
+      const next = message.html.indexOf(heading);
+      equal(next > position, true);
+      position = next;
+    }
+    for (
+      const expected of [
+        name,
+        "Stripe Sandbox purchase",
+        "Not yet completed",
+        reference,
+        "Support hours",
+      ]
+    ) {
+      equal(message.html.includes(expected), true);
+    }
+    equal(message.text.includes(`Purchasing for themselves: ${answer}`), true);
+    equal(message.html.includes("<b>"), false);
+  }
+});
+
+Deno.test("an earlier attempt retains the exact original Resend payload and key", async () => {
+  let sends = 0;
+  const delivery = notificationFixture(
+    () =>
+      ++sends === 1
+        ? Response.json(null, { status: 503 })
+        : Response.json({ id: providerId }),
+    true,
+    {
+      templateVersion: 1,
+      purchaserIsParticipant: false,
+      participantFirstName: "Ignored",
+    },
+  );
+  equal(await delivery.retry(), "retryable_failure");
+  delivery.release();
+  equal(await delivery.retry(), "sent");
+  equal(delivery.emails[0].body, delivery.emails[1].body);
+  equal(delivery.emails[0].key, delivery.emails[1].key);
+  equal(delivery.emails[0].key, `pure-private-support-purchase/${reference}`);
+  const digest = new Uint8Array(
+    await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(delivery.emails[0].body),
+    ),
+  );
+  const hex = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+  // Captured from the deployed renderer using the same synthetic purchase.
+  equal(
+    hex,
+    "9c1fd7045b314d856f6720c5df263ea4320ae01d1814e047dcf154b8f72e9097",
+  );
 });

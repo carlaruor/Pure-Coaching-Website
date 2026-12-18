@@ -25,14 +25,18 @@ The payment-related migrations must be present in this order.
 4. `20261203000000_reconcile_private_support_stripe_payments.sql`
 5. `20261213000000_private_support_purchase_notifications.sql`
 
-If reconciliation is already installed, only the notification migration should
-be pending for this release. Review all pending baseline migrations on a fresh
-project. Apply
-the reviewed set with `supabase db push --linked`. This migration retires the
-v2 claim RPC. Deploy the matching `create-checkout-session` revision, which
-uses v3 to persist mode before contacting Stripe, before any future controlled
-checkout testing. An older checkout function cannot claim drafts against the
-new schema. Keep checkout disabled if reverting the function alone.
+6. `20261213010000_private_support_payment_confirmation.sql`
+7. `20261214000000_private_support_purchase_participant_identity.sql`
+8. `20261218000000_propagate_private_support_participant_identity.sql`
+9. `20261218010000_private_support_notification_participant_template.sql`
+
+If the participant identity migrations are already applied, review the
+dry run for the new notification template migration. Apply the reviewed
+set with `supabase db push --linked`. Once PostgREST exposes
+`claim_private_support_purchase_notification_v2`, deploy the updated
+`stripe-webhook` entrypoint as described below and use the retry script from
+the same revision. The existing checkout and questionnaire deployment
+procedures are separate from this release.
 
 ## Configure Stripe and deploy the receiver
 
@@ -164,6 +168,16 @@ committed. A failed email leaves the purchase paid. The email uses persisted
 purchase and booking fields. Sandbox purchases go to the configured internal
 inbox and carry a Sandbox marker in the body.
 
+The first claim pins `email_template_version` on the purchase. A previous
+attempt with no stored version uses the original template and the same
+Resend key. New claims from the updated webhook use the participant
+template, including an explicit fallback for unknown participant identity.
+During migration rollout, old callers can still claim the original
+template. Once a notification is pinned to the participant template, old
+callers leave it available for the updated webhook or operator script.
+Previously sent notifications remain ineligible. Keep the persisted fields
+used in the email stable while a notification is eligible for retry.
+
 The claim RPC allows up to three attempts, with a two-minute lease. A
 duplicate paid delivery may retry an eligible claim. A Resend timeout,
 transport failure, missing message ID on success, HTTP 408/429/5xx or
@@ -179,7 +193,7 @@ For operator recovery:
 1. In a privileged Supabase SQL console, inspect only the purchase UUID, mode,
    payment and email status, `email_notification_queued_at`,
    `email_attempt_count`, `email_last_attempt_at`, `email_sent_at`,
-   `email_retryable` and `email_provider_id`. A `pending` row with a nonzero
+   `email_retryable`, `email_provider_id` and `email_template_version`. A `pending` row with a nonzero
    attempt count can mean the worker stopped after making a provider request.
    Check Resend’s request history before deciding whether to retry.
 2. For one eligible purchase, run the command below from a trusted operator

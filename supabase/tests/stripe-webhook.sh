@@ -400,3 +400,18 @@ assert_result "set role service_role; select count(*) from jsonb_object_keys(
   public.claim_private_support_purchase_notification(false, 'cs_test_Participant13')) key
   where key ilike '%participant%'" 0
 echo "Participant checkout and reconciliation tests passed"
+
+"${db[@]}" -f supabase/migrations/20261218010000_private_support_notification_participant_template.sql
+assert_result "select has_function_privilege('anon', 'public.claim_private_support_purchase_notification_v2(boolean,text,uuid,integer)', 'execute')" f
+assert_result "set role service_role; select public.claim_private_support_purchase_notification_v2(false, 'cs_test_Synthetic4') is null" t
+assert_result "set role service_role; select public.claim_private_support_purchase_notification_v2(false, 'cs_test_Synthetic1') is null" t
+age_notification="update public.private_support_purchases set email_last_attempt_at = now() - interval '3 minutes'"
+assert_result "$age_notification where stripe_checkout_session_id = 'cs_test_Participant13';
+  set role service_role; select public.claim_private_support_purchase_notification_v2(false, 'cs_test_Participant13')->>'templateVersion'" 1
+assert_result "set role service_role; select public.claim_private_support_purchase_notification_v2(false, 'cs_test_Participant13') is null" t
+assert_result "set role service_role; select public.claim_private_support_purchase_notification_v2(false, 'cs_test_Participant12')->>'participantFirstName'" Synthetic
+assert_result "select email_template_version from public.private_support_purchases where stripe_checkout_session_id = 'cs_test_Participant12'" 2
+assert_result "$age_notification where stripe_checkout_session_id = 'cs_test_Participant12';
+  set role service_role; select public.claim_private_support_purchase_notification(false, 'cs_test_Participant12') is null" t
+assert_result "set role service_role; select public.claim_private_support_purchase_notification_v2(false, 'cs_test_Participant12')->>'templateVersion'" 2
+echo "Purchase notification template compatibility tests passed"
