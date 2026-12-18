@@ -8235,6 +8235,10 @@ body.has-modal-open {
 .private-booking__personal-grid label { color: var(--color-navy); font-size: .86rem; font-weight: 700; }
 .private-booking__personal-grid input { display: block; width: 100%; min-height: 46px; margin-top: 7px; padding: 10px 12px; border: 1px solid var(--color-border-strong); border-radius: var(--radius-small); color: var(--color-text); background: var(--color-white); font-weight: 400; }
 .private-booking__personal-grid input:focus { border-color: var(--color-orange); outline: 3px solid color-mix(in srgb, var(--color-orange) 18%, transparent); outline-offset: 1px; }
+.private-booking__participant, .private-booking__security { grid-column: 1 / -1; }
+.private-booking__participant-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; max-width: 280px; }
+.private-booking__participant [hidden], .private-booking__security[hidden], .private-booking .button[hidden] { display: none; }
+.private-booking__security { margin-top: 8px; }
 .private-booking__days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
 .private-booking__times { display: grid; gap: 6px; }
 .private-booking__choice { position: relative; cursor: pointer; }
@@ -8248,6 +8252,7 @@ body.has-modal-open {
 .private-booking__error, .private-booking__storage-error { grid-column: 1 / -1; color: #a52a00; font-size: .85rem; }
 .private-booking__payment-note { grid-column: 1 / -1; margin-top: 14px; color: var(--color-muted); font-size: .85rem; text-align: right; }
 .private-booking .button { grid-column: 1 / -1; justify-self: end; width: 150px; min-height: 46px; background: #ff5900; color: #fff; cursor: pointer; }
+.private-booking [data-check-existing-payment] { width: auto; }
 .private-booking .button:hover { background: #d94d00; }
 .private-booking .button:disabled { border-color: var(--color-border-strong); color: var(--color-muted); background: var(--color-border); cursor: not-allowed; opacity: 1; }
 @media (max-width: 639px) {

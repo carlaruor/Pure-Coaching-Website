@@ -26,7 +26,11 @@ export function storePaymentProof({ sessionId, ownershipCredential }, storage) {
 // The checkout caller keeps the same identity and booking data when retrying.
 // Public booking remains disabled. A controlled checkout client can use this
 // module to persist the proof before redirecting in the current tab.
-export async function createOwnedCheckout(payload, { testerToken, browser = window } = {}) {
+/**
+ * @param {Record<string, unknown>} payload
+ * @param {{testerToken?: string, mode?: 'test' | 'live', browser?: Window & typeof globalThis}} [options]
+ */
+export async function createOwnedCheckout(payload, { testerToken, mode, browser = window } = {}) {
   if (typeof payload.ownershipNonce !== 'string' || !proofPattern.test(payload.ownershipNonce)) {
     throw new Error('Checkout ownership nonce unavailable');
   }
@@ -34,17 +38,36 @@ export async function createOwnedCheckout(payload, { testerToken, browser = wind
   if (testerToken) headers['X-Private-Checkout-Token'] = testerToken;
   const response = await browser.fetch(`${project}/create-checkout-session`, {
     method: 'POST', headers, body: JSON.stringify(payload),
-    cache: 'no-store', credentials: 'omit', redirect: 'error',
+    cache: 'no-store', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(20_000),
   });
-  if (!response.ok) throw new Error('Checkout unavailable');
-  const checkout = await response.json();
+  const checkout = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw Object.assign(new Error('Checkout unavailable'), {
+      status: response.status,
+      code: typeof checkout?.code === 'string' ? checkout.code : null,
+    });
+  }
+  if (checkout?.ok !== true || typeof checkout.checkoutUrl !== 'string'
+      || !validProof(checkout.sessionId, checkout.ownershipCredential)) throw new Error('Checkout unavailable');
   const redirect = new URL(checkout.checkoutUrl);
-  if (checkout.ok !== true || redirect.origin !== 'https://checkout.stripe.com'
-      || redirect.username || redirect.password || redirect.pathname !== `/c/pay/${checkout.sessionId}`) {
+  const validPath = redirect.pathname === `/c/pay/${checkout.sessionId}`
+    || redirect.pathname === `/g/pay/${checkout.sessionId}`;
+  if (redirect.origin !== 'https://checkout.stripe.com' || redirect.username || redirect.password
+      || !validPath || (mode && !checkout.sessionId.startsWith(`cs_${mode}_`))) {
     throw new Error('Checkout unavailable');
   }
   storePaymentProof(checkout, browser.sessionStorage);
   return redirect.href;
+}
+
+export function readPaymentProof(browser) {
+  try {
+    const proof = JSON.parse(browser.sessionStorage.getItem(storageKey) || 'null');
+    return proof && validProof(proof.sessionId, proof.ownershipCredential)
+      ? { sessionId: proof.sessionId, ownershipCredential: proof.ownershipCredential } : null;
+  } catch {
+    return null;
+  }
 }
 
 export function capturePaymentReturn(browser) {
@@ -59,11 +82,6 @@ export function capturePaymentReturn(browser) {
       ? { paymentSession: sessionId } : {};
     browser.history.replaceState(state, '', url.pathname + url.search + url.hash);
   }
-  try {
-    const proof = JSON.parse(browser.sessionStorage.getItem(storageKey) || 'null');
-    return proof && proof.sessionId === sessionId && validProof(sessionId, proof.ownershipCredential)
-      ? { sessionId, ownershipCredential: proof.ownershipCredential } : null;
-  } catch {
-    return null;
-  }
+  const proof = readPaymentProof(browser);
+  return proof?.sessionId === sessionId ? proof : null;
 }

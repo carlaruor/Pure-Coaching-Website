@@ -192,3 +192,44 @@ Deno.test("checkout handoff stores ownership before returning the Stripe URL", a
   equal(await createOwnedCheckout(identity, { browser }), url);
   equal(stored, proof);
 });
+
+Deno.test("ownership handoff accepts live g/pay links and rejects wrong mode or session", async () => {
+  const identity = newCheckoutIdentity();
+  const liveSession = "cs_live_Synthetic";
+  const liveUrl =
+    `https://checkout.stripe.com/g/pay/${liveSession}#synthetic%2Ffragment`;
+  let stored = 0;
+  let checkoutUrl = liveUrl;
+  let responseSession = liveSession;
+  const mock = {
+    fetch: () =>
+      Promise.resolve(Response.json({
+        ok: true,
+        checkoutUrl,
+        sessionId: responseSession,
+        ownershipCredential,
+      })),
+    sessionStorage: { setItem: () => stored++ },
+  };
+  const browser = mock as unknown as NonNullable<
+    Parameters<typeof createOwnedCheckout>[1]
+  >["browser"];
+  equal(
+    await createOwnedCheckout(identity, { mode: "live", browser }),
+    liveUrl,
+  );
+  for (const replacement of ["cs_live_Different", "cs_test_Synthetic"]) {
+    responseSession = replacement;
+    checkoutUrl = replacement === "cs_live_Different"
+      ? liveUrl
+      : liveUrl.replace(liveSession, replacement);
+    let rejected = false;
+    try {
+      await createOwnedCheckout(identity, { mode: "live", browser });
+    } catch {
+      rejected = true;
+    }
+    equal(rejected, true);
+  }
+  equal(stored, 1);
+});

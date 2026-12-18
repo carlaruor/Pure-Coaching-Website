@@ -2,7 +2,7 @@
 
 ## Status and scope
 
-The `create-checkout-session` Edge Function prepares a Stripe-hosted, one-time Checkout Session for the existing Private Support booking fields. It is intentionally disconnected from the public booking button, which remains disabled. This implementation does not verify payments, create `private_support_purchases`, send notifications, submit questionnaires or fulfil sessions.
+The `create-checkout-session` Edge Function prepares a Stripe-hosted, one-time Checkout Session for the existing Private Support booking fields. The public booking form uses the shared checkout helper and ships with payment disabled. This implementation does not verify payments, create `private_support_purchases`, send notifications, submit questionnaires or fulfil sessions.
 
 Do not enable real customer checkout until a separately reviewed Stripe webhook verifies signed events and atomically creates the purchase record. A success-page redirect is not proof of payment.
 
@@ -96,7 +96,7 @@ returned URL with `location.assign(url)`. Generate a new identity only for a
 new checkout. The helper stores only the Stripe Session ID and ownership
 credential in tab-scoped session storage before returning the redirect URL.
 Keep checkout initiation and the success page on the same origin and in the
-same tab. The public booking UI remains disabled.
+same tab. The temporary localhost tester remains the controlled Sandbox flow.
 
 The checkout response includes `sessionId` and `ownershipCredential`.
 Checkout derives the same signed credential on a retry of the same request.
@@ -149,6 +149,27 @@ storage requires support assistance. No customer-facing recovery link is
 introduced here. A cancelled/refunded persisted state does not display a
 successful payment.
 
+## Public booking configuration
+
+The public booking form reads the public Turnstile site key from
+`form-submission-config.js`. It uses the `private_checkout` action and
+shares the checkout endpoint and payment proof storage with
+`private-payment-session.js`. Keep `privateSupportCheckoutEnabled=false`
+in the website config and `PRIVATE_CHECKOUT_ENABLED=false` in the server
+environment for this release. The booking form checks HTTPS and accepts
+only live Checkout URLs. The existing temporary localhost tester is the
+Sandbox entry point and supplies the tester credential separately.
+
+The browser keeps booking details and retry identity in page memory.
+An unchanged retry reuses the request UUID and ownership nonce, with a new
+Turnstile token. A network or otherwise uncertain outcome blocks edited
+retries in that page. Once Checkout is prepared, the browser saves only
+its Session ID and ownership credential in the shared tab-scoped key.
+If that proof is present on return to the booking page, the form offers
+a payment status check. Closing or refreshing the page before proof was
+saved can lose the retry identity. If an earlier payment may have succeeded,
+check its status with support before starting over.
+
 ## Required Edge Function configuration
 
 Configure secrets in the intended Supabase project without writing values to the repository:
@@ -186,7 +207,7 @@ This branch does not deploy the function or enable checkout. After review and ex
 8. Verify duplicate requests return the same unexpired Checkout URL and concurrent requests do not create multiple Sessions. Simulate an ambiguous provider timeout and confirm the retry reuses the identical body, `expires_at` and idempotency key.
 9. For a checkout-only environment, confirm that a Checkout Session alone creates no purchase. After installing the webhook migration, cleanup retains unresolved drafts until reconciliation or privileged review. Follow the [Stripe Sandbox webhook runbook](private-support-stripe-webhook-deployment.md) to verify payment confirmation.
 
-Do not connect or enable the public booking button during this procedure.
+Keep the public booking flag disabled throughout the controlled Sandbox procedure.
 
 ## Security and launch blockers
 

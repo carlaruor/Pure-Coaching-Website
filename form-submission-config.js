@@ -7,6 +7,7 @@
 // match the reviewed Cloudflare widget rather than a test key.
 const productionFormSubmissionConfig = {
   enabled: true,
+  privateSupportCheckoutEnabled: false,
   endpoint: 'https://ovsedudlfslldvhmswjy.supabase.co/functions/v1/submit-form',
   documentUploadsEnabled: false,
   employmentSubmissionsEnabled: true,
