@@ -64,6 +64,17 @@ function normaliseAnswers(value: unknown): Record<string, string> | null {
   return Object.values(answers).some(Boolean) ? answers : null;
 }
 
+function parseSupabaseSecretKeys(raw: string): string {
+  const keys = JSON.parse(raw);
+  if (
+    !keys || typeof keys !== "object" || Array.isArray(keys) ||
+    typeof keys.default !== "string" || !keys.default.trim()
+  ) {
+    throw new Error("Supabase configuration unavailable");
+  }
+  return keys.default;
+}
+
 async function readRequest(request: Request) {
   if (!request.body) throw new Error("Missing body");
   const reader = request.body.getReader();
@@ -111,6 +122,222 @@ function trustedRateSource(request: Request, hosted: boolean): string {
     }
   }
   return "shared";
+}
+
+const NOTIFICATION_FROM =
+  "Pure Coaching Website <notifications@pure-coaching.com.au>";
+const NOTIFICATION_TO = "info@pure-coaching.com.au";
+const NOTIFICATION_TIMEOUT_MS = 10_000;
+const referenceFormat = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const brisbaneDateTime = new Intl.DateTimeFormat("en-AU", {
+  timeZone: "Australia/Brisbane",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+
+type QuestionnaireNotification = {
+  id: string;
+  attempt: number;
+  deadline: string;
+  templateVersion: number;
+  purchaserFirstName: string;
+  purchaserLastName: string;
+  participantFirstName: string | null;
+  participantLastName: string | null;
+  packageName: string;
+  supportHours: number;
+  completedAt: string;
+  livemode: boolean;
+};
+
+function escapeHtml(value: string): string {
+  const entities: Record<string, string> = {
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "'": "&#39;",
+    '"': "&quot;",
+  };
+  return value.replace(/[&<>'"]/g, (character) => entities[character]);
+}
+
+function formatBrisbaneTimestamp(value: string): string {
+  const parts = Object.fromEntries(
+    brisbaneDateTime.formatToParts(new Date(value)).map((
+      { type, value },
+    ) => [type, value]),
+  );
+  return `${parts.day}/${parts.month}/${parts.year} ${parts.hour}:${parts.minute}:${parts.second} AEST`;
+}
+
+function questionnaireEmail(purchase: QuestionnaireNotification) {
+  const participant =
+    purchase.participantFirstName && purchase.participantLastName
+      ? `${purchase.participantFirstName} ${purchase.participantLastName}`
+      : "Participant details not provided";
+  const subject = `New Private Support Questionnaire – ${
+    participant.replaceAll("\r", " ").replaceAll("\n", " ")
+  }`;
+  const heading = "Questionnaire completed";
+  const introduction =
+    "The Private Support questionnaire for this purchase has been completed.";
+  const notice = "The responses are securely stored in the purchase record.";
+  const sandbox = purchase.livemode ? "" : "Stripe Sandbox purchase";
+  const sections = [
+    {
+      title: "Participant and purchaser",
+      rows: [
+        ["Participant full name", participant],
+        [
+          "Purchaser full name",
+          `${purchase.purchaserFirstName} ${purchase.purchaserLastName}`,
+        ],
+      ],
+    },
+    {
+      title: "Purchase Details",
+      rows: [
+        ["Package name", purchase.packageName],
+        ["Support hours", String(purchase.supportHours)],
+      ],
+    },
+    {
+      title: "Questionnaire",
+      rows: [
+        ["Status", "Completed"],
+        [
+          "Completed at",
+          formatBrisbaneTimestamp(purchase.completedAt),
+        ],
+      ],
+    },
+    { title: "Purchase Reference", rows: [["Purchase UUID", purchase.id]] },
+  ];
+  const tables = sections.map(({ title, rows }) =>
+    `<h2 style="color:#1D252D;font-size:18px">${title}</h2><table style="width:100%;border-collapse:collapse;background:#f8fbfd;border:1px solid #B7DCF6">${
+      rows.map(([label, value]) =>
+        `<tr><th scope="row" style="padding:10px 12px;text-align:left;border-bottom:1px solid #e7edf1;color:#1D252D;width:34%;font-size:14px">${label}</th><td style="padding:10px 12px;border-bottom:1px solid #e7edf1;color:#020A0A;font-size:14px;white-space:pre-wrap">${
+          escapeHtml(value)
+        }</td></tr>`
+      ).join("")
+    }</table>`
+  ).join("");
+  const html =
+    `<!doctype html><html><body style="margin:0;background:#f4f7f9;font-family:Arial,sans-serif;color:#020A0A"><div style="max-width:680px;margin:0 auto;padding:28px 16px"><div style="height:8px;background:#FF5900;border-radius:12px 12px 0 0"></div><div style="background:#fff;padding:28px;border-radius:0 0 12px 12px"><p style="margin:0 0 8px;color:#FF5900;font-size:12px;font-weight:700;letter-spacing:.12em;text-transform:uppercase">Pure Coaching website</p><h1 style="color:#1D252D;font-size:26px">${heading}</h1>${
+      sandbox ? `<p>${sandbox}</p>` : ""
+    }<p style="color:#42515c">${introduction}</p>${tables}<p style="margin:22px 0 0;color:#5d6971;font-size:12px">${notice}</p></div></div></body></html>`;
+  const text = [
+    heading,
+    sandbox,
+    introduction,
+    ...sections.map(({ title, rows }) =>
+      [title, ...rows.map(([label, value]) => `${label}: ${value}`)].join("\n")
+    ),
+    notice,
+  ].filter(Boolean).join("\n\n");
+  return {
+    from: NOTIFICATION_FROM,
+    to: [NOTIFICATION_TO],
+    subject,
+    html,
+    text,
+  };
+}
+
+export async function notifyPrivateSupportQuestionnaire(
+  selector:
+    | { p_credential_hash: string; p_livemode: boolean }
+    | { p_purchase_id: string; p_livemode: boolean },
+  {
+    env = (key: string) => Deno.env.get(key),
+    fetcher = fetch,
+    now = Date.now,
+  } = {},
+): Promise<string> {
+  try {
+    const url = env("SUPABASE_URL");
+    const keys = env("SUPABASE_SECRET_KEYS");
+    const resendKey = env("RESEND_API_KEY");
+    if (!url || !keys || !resendKey) return "unavailable";
+    const apikey = parseSupabaseSecretKeys(keys);
+    const rpc = async (name: string, args: Record<string, unknown>) => {
+      const response = await fetcher(new URL(`/rest/v1/rpc/${name}`, url), {
+        method: "POST",
+        headers: { apikey, "Content-Type": "application/json" },
+        body: JSON.stringify(args),
+        signal: AbortSignal.timeout(NOTIFICATION_TIMEOUT_MS),
+        redirect: "error",
+      });
+      if (!response.ok) throw new Error("Notification state unavailable");
+      return await response.json();
+    };
+
+    const purchase: QuestionnaireNotification | null = await rpc(
+      "claim_private_support_questionnaire_notification",
+      selector,
+    );
+    if (!purchase) return "not_claimed";
+    if (purchase.templateVersion !== 1) {
+      return "unavailable";
+    }
+    // Never call the provider after the claim lease or the conservative retry window.
+    if (!(Date.parse(purchase.deadline) - now() > NOTIFICATION_TIMEOUT_MS)) {
+      return "claim_expired";
+    }
+
+    let providerId: string | null = null;
+    let retryable = true;
+    try {
+      const response = await fetcher("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          "Content-Type": "application/json",
+          "Idempotency-Key":
+            `pure-private-support-questionnaire/${purchase.id}`,
+        },
+        body: JSON.stringify(questionnaireEmail(purchase)),
+        signal: AbortSignal.timeout(NOTIFICATION_TIMEOUT_MS),
+        redirect: "error",
+      });
+      const body = await response.json().catch(() => null);
+      if (
+        response.ok && typeof body?.id === "string" &&
+        referenceFormat.test(body.id)
+      ) {
+        providerId = body.id;
+      }
+      retryable = !providerId && (
+        response.ok || response.status === 408 || response.status === 429 ||
+        response.status >= 500 ||
+        (response.status === 409 &&
+          body?.name === "concurrent_idempotent_requests")
+      );
+    } catch {
+      // A timeout or transport failure cannot establish whether Resend accepted it.
+    }
+
+    retryable = retryable && purchase.attempt < 3;
+    const finished = await rpc(
+      "finish_private_support_questionnaire_notification",
+      {
+        p_purchase_id: purchase.id,
+        p_attempt: purchase.attempt,
+        p_provider_id: providerId,
+        p_retryable: retryable,
+      },
+    );
+    if (finished !== true) return "unavailable";
+    return providerId ? "sent" : retryable ? "retryable_failure" : "failed";
+  } catch {
+    // The questionnaire transaction has already committed. Leave the durable claim recoverable.
+    return "unavailable";
+  }
 }
 
 export function createQuestionnaireHandler({
@@ -171,18 +398,14 @@ export function createQuestionnaireHandler({
       ) {
         return reply(503, "unavailable");
       }
-      const keys = JSON.parse(rawKeys);
-      if (
-        !keys || typeof keys !== "object" || Array.isArray(keys) ||
-        typeof keys.default !== "string" || !keys.default.trim()
-      ) return reply(503, "unavailable");
+      const apikey = parseSupabaseSecretKeys(rawKeys);
       const rpc = async (name: string, args: Record<string, unknown>) => {
         const response = await fetcher(
           new URL(`/rest/v1/rpc/${name}`, baseUrl),
           {
             method: "POST",
             headers: {
-              apikey: keys.default,
+              apikey,
               "Content-Type": "application/json",
             },
             redirect: "error",
@@ -268,13 +491,20 @@ export function createQuestionnaireHandler({
       }
       const answers = normaliseAnswers(body.answers);
       if (!answers) return reply(400, "invalid");
+      const credentialHash = await digest(body.questionnaireCredential);
       const outcome = await rpc("complete_private_support_questionnaire", {
-        p_credential_hash: await digest(body.questionnaireCredential),
+        p_credential_hash: credentialHash,
         p_livemode: mode === "live",
         p_answers: answers,
         p_consent: true,
       });
-      if (outcome === "completed") return reply(200, "completed");
+      if (outcome === "completed") {
+        await notifyPrivateSupportQuestionnaire({
+          p_credential_hash: credentialHash,
+          p_livemode: mode === "live",
+        }, { env, fetcher });
+        return reply(200, "completed");
+      }
       if (outcome === "conflict") return reply(409, "conflict");
       if (outcome === "unauthorised") return reply(404, "unauthorised");
       if (outcome === "invalid") return reply(400, "invalid");

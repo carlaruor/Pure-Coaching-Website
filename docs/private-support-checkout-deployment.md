@@ -273,3 +273,46 @@ no saved answers. If the connection drops, retry the same answers with
 the original credential before expiry. Once expired, an ambiguous outcome
 requires a privileged support check. There is no cross-device recovery or
 questionnaire email flow in this release.
+
+### Questionnaire completion notification
+
+Apply `20261222010000_private_support_questionnaire_notification.sql` after
+`20261222000000_private_support_questionnaire_submission.sql`. The migration
+adds independent `questionnaire_email_*` fields and queues the notification
+in the same transaction that completes the questionnaire. Existing completed
+questionnaires keep a NULL queue timestamp.
+
+After PostgREST exposes the claim and finish RPCs, deploy the updated
+`submit-private-support-questionnaire` using the Dashboard instructions
+above. Reuse the existing `RESEND_API_KEY` authorised for
+`notifications@pure-coaching.com.au`. The recipient is
+`info@pure-coaching.com.au`. No additional secret is needed. In a controlled
+Sandbox check, confirm the message contains the purchase UUID and completion
+time in Brisbane, and compare the UUID with the purchase notification.
+
+The questionnaire sender pins its own template version and uses
+`pure-private-support-questionnaire/<purchase-uuid>` for Resend idempotency.
+Delivery permits three attempts, with a two-minute lease and a 23-hour
+window from questionnaire completion. Keep the Resend account and persisted
+email fields stable during retries. A payload conflict ends automatic
+retry eligibility. Successful questionnaire submission remains complete
+when Resend fails.
+
+For one eligible notification, inspect its `questionnaire_email_*` tracking
+fields from a privileged console and wait for the lease to expire. Load
+`SUPABASE_URL`, `SUPABASE_SECRET_KEYS` and `RESEND_API_KEY` from approved
+secret storage in a trusted operator environment. Set
+`SUPABASE_PROJECT_HOST` to the project hostname and `PURCHASE_UUID` to
+the purchase ID. Use `test` or `live` to match the original purchase.
+
+```sh
+deno run --allow-env=SUPABASE_URL,SUPABASE_SECRET_KEYS,RESEND_API_KEY \
+  --allow-net="$SUPABASE_PROJECT_HOST,api.resend.com" \
+  supabase/scripts/retry-private-support-questionnaire-notification.ts "$PURCHASE_UUID" test
+```
+
+The script prints a status only. It can recover a notification within its
+retry window even after the questionnaire credential expires. Check Resend's
+request and delivery records for ambiguous outcomes. Beyond the window or
+attempt limit, investigate manually and keep the original queue timestamp,
+attempt counter and provider key. There is no scheduled retry worker.

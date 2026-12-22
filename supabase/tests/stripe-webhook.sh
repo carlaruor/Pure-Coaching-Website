@@ -495,3 +495,51 @@ assert_result "drop trigger test_questionnaire_rollback on public.private_suppor
   set role service_role; $submit_short" unauthorised
 assert_result "set role service_role; $issue_short is null" t
 echo "Private Support questionnaire database tests passed"
+
+"${db[@]}" -f supabase/migrations/20261222010000_private_support_questionnaire_notification.sql
+assert_result "select has_function_privilege('anon', 'public.claim_private_support_questionnaire_notification(boolean,text,uuid)', 'execute')" f
+assert_result "select has_function_privilege('authenticated', 'public.finish_private_support_questionnaire_notification(uuid,integer,text,boolean)', 'execute')" f
+historical_questionnaire="(select id from public.private_support_purchases where stripe_checkout_session_id = 'cs_test_Participant12')"
+assert_result "set role service_role; select public.claim_private_support_questionnaire_notification(false, null, $historical_questionnaire) is null" t
+assert_result "select questionnaire_email_queued_at is null from public.private_support_purchases where id = $historical_questionnaire" t
+
+"${db[@]}" -c "insert into private.private_support_payment_ownership(draft_id, credential_hash)
+  select id, repeat('d', 64) from private.private_support_checkout_drafts where stripe_checkout_session_id = 'cs_test_Identity10'"
+assert_result "set role service_role; select public.issue_private_support_questionnaire_credential(
+  'cs_test_Identity10', repeat('d', 64), repeat('e', 64), false) is not null" t
+questionnaire_purchase="(select id from public.private_support_purchases where stripe_checkout_session_id = 'cs_test_Identity10')"
+purchase_email_state="select concat_ws(':', email_status, email_attempt_count, email_last_attempt_at, email_template_version) from public.private_support_purchases where id = $questionnaire_purchase"
+original_purchase_email=$("${db[@]}" -c "$purchase_email_state")
+new_submission="select public.complete_private_support_questionnaire(repeat('e', 64), false, '$answers', true)"
+assert_result "set role service_role; $new_submission" completed
+assert_result "select questionnaire_email_queued_at = questionnaire_completed_at from public.private_support_purchases where id = $questionnaire_purchase" t
+assert_result "set role service_role; $new_submission" completed
+assert_result "set role service_role; select public.claim_private_support_questionnaire_notification(true, null, $questionnaire_purchase) is null" t
+claim_questionnaire_email="select coalesce(public.claim_private_support_questionnaire_notification(false, repeat('e', 64))->>'attempt', 'none')"
+
+"${db[@]}" -c "begin; set role service_role; $claim_questionnaire_email; select pg_sleep(1); commit" >"$cluster/questionnaire-email-first" &
+notification_pid=$!
+"${db[@]}" -c "set role service_role; $claim_questionnaire_email" >"$cluster/questionnaire-email-second"
+wait "$notification_pid"
+[[ "$(cat "$cluster/questionnaire-email-first" "$cluster/questionnaire-email-second" | sed '/^$/d' | sort)" == $'1\nnone' ]]
+finish_questionnaire_email="select public.finish_private_support_questionnaire_notification($questionnaire_purchase"
+assert_result "set role service_role; $finish_questionnaire_email, 1, null, true)" t
+assert_result "select payment_status || ':' || questionnaire_email_status || ':' || questionnaire_email_retryable::text
+  from public.private_support_purchases where id = $questionnaire_purchase and questionnaire_completed_at is not null" paid:failed:true
+recovery="select public.claim_private_support_questionnaire_notification(false, null, $questionnaire_purchase)"
+assert_result "set role service_role; $recovery is null" t
+assert_result "update public.private_support_purchases
+  set questionnaire_email_last_attempt_at = now() - interval '3 minutes',
+      questionnaire_email_queued_at = now() - interval '24 hours' where id = $questionnaire_purchase;
+  set role service_role; $recovery is null" t
+assert_result "update public.private_support_purchases
+  set questionnaire_email_queued_at = questionnaire_completed_at where id = $questionnaire_purchase;
+  set role service_role; $recovery ->>'templateVersion'" 1
+assert_result "set role service_role; $finish_questionnaire_email, 1, '$provider_id', false)" f
+assert_result "set role service_role; $finish_questionnaire_email, 2, '$provider_id', false)" t
+assert_result "set role service_role; $recovery is null" t
+assert_result "set role service_role; $claim_questionnaire_email" none
+assert_result "select questionnaire_email_status || ':' || questionnaire_email_attempt_count || ':' || questionnaire_email_provider_id
+  from public.private_support_purchases where id = $questionnaire_purchase and questionnaire_email_sent_at is not null" "sent:2:$provider_id"
+assert_result "$purchase_email_state" "$original_purchase_email"
+echo "Private Support questionnaire notification database tests passed"

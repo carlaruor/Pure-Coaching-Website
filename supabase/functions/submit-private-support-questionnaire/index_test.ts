@@ -1,4 +1,7 @@
-import { createQuestionnaireHandler } from "./index.ts";
+import {
+  createQuestionnaireHandler,
+  notifyPrivateSupportQuestionnaire,
+} from "./index.ts";
 
 const origin = "https://example.test";
 const ownershipCredential = "a".repeat(64);
@@ -22,12 +25,18 @@ function equal(actual: unknown, expected: unknown) {
   }
 }
 
-function fixture(outcome: unknown, limit = true, configured = true) {
+function fixture(
+  outcome: unknown,
+  limit = true,
+  configured = true,
+  notification?: typeof fetch,
+) {
   const calls: Record<string, unknown>[] = [];
   const handler = createQuestionnaireHandler({
     env: (name) =>
       ({
         ALLOWED_ORIGINS: origin,
+        ...(notification ? { RESEND_API_KEY: "synthetic-resend-key" } : {}),
         STRIPE_CHECKOUT_ENVIRONMENT: "test",
         RATE_LIMIT_SALT: "synthetic-salt",
         SUPABASE_URL: "https://database.invalid",
@@ -35,6 +44,13 @@ function fixture(outcome: unknown, limit = true, configured = true) {
         PRIVATE_QUESTIONNAIRE_ISSUANCE_SECRET: configured ? "c".repeat(64) : "",
       } as Record<string, string>)[name],
     fetcher: (input, init) => {
+      if (
+        notification &&
+        (String(input).includes("questionnaire_notification") ||
+          String(input) === "https://api.resend.com/emails")
+      ) {
+        return notification(input, init);
+      }
       calls.push(JSON.parse(String(init?.body)));
       return Promise.resolve(
         Response.json(String(input).endsWith("rate_limit") ? limit : outcome),
@@ -130,4 +146,166 @@ Deno.test("fails closed for disallowed origins, missing configuration and rate l
   equal(calls.length, 1);
   equal((await fixture(null, true, false).post(issue)).status, 503);
   equal((await fixture(null).post(issue)).status, 404);
+});
+
+const purchaseId = "9f075c1c-bf19-40ca-b9de-9b27187c653e";
+const messageId = "532b83c4-8f3b-45b2-b754-718a545a2f79";
+function deliveryFixture(
+  provider = () => Response.json({ id: messageId }),
+  settle = true,
+) {
+  const claim = {
+    id: purchaseId,
+    attempt: 1,
+    templateVersion: 1,
+    deadline: "2030-01-01T00:00:00Z",
+    purchaserFirstName: "Synthetic <b>",
+    purchaserLastName: "Purchaser",
+    participantFirstName: "Other <img>\r\n",
+    participantLastName: "Participant & Family",
+    packageName: "15 Sessions",
+    supportHours: 15,
+    completedAt: "2026-12-22T17:05:06Z",
+    livemode: false,
+    answers: "private answer",
+    consent: "private consent",
+    ownershipCredential: "private credential",
+  };
+  let eligible = true;
+  let attempt = 0;
+  const requests: { key: string | null; body: string }[] = [];
+  const results: Record<string, unknown>[] = [];
+  const selectors: Record<string, unknown>[] = [];
+  const fetcher: typeof fetch = (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/claim_private_support_questionnaire_notification")) {
+      selectors.push(JSON.parse(String(init?.body)));
+      if (!eligible) return Promise.resolve(Response.json(null));
+      eligible = false;
+      return Promise.resolve(Response.json({ ...claim, attempt: ++attempt }));
+    }
+    if (url.endsWith("/finish_private_support_questionnaire_notification")) {
+      results.push(JSON.parse(String(init?.body)));
+      return Promise.resolve(Response.json(settle));
+    }
+    equal(url, "https://api.resend.com/emails");
+    requests.push({
+      key: new Headers(init?.headers).get("Idempotency-Key"),
+      body: String(init?.body),
+    });
+    return Promise.resolve(provider());
+  };
+  return {
+    fetcher,
+    requests,
+    results,
+    selectors,
+    release: () => eligible = true,
+    retry: () =>
+      notifyPrivateSupportQuestionnaire({
+        p_purchase_id: purchaseId,
+        p_livemode: false,
+      }, {
+        env: (key) =>
+          ({
+            SUPABASE_URL: "https://database.invalid",
+            SUPABASE_SECRET_KEYS: '{"default":"synthetic"}',
+            RESEND_API_KEY: "synthetic-resend-key",
+          } as Record<string, string>)[key],
+        fetcher,
+      }),
+  };
+}
+
+Deno.test("concurrent completions claim one styled, escaped and privacy-safe questionnaire email", async () => {
+  const delivery = deliveryFixture();
+  const { post } = fixture("completed", true, true, delivery.fetcher);
+  for (const response of await Promise.all([post(submit), post(submit)])) {
+    equal(await response.json(), { state: "completed" });
+  }
+  equal(delivery.selectors.length, 2);
+  equal(delivery.requests.length, 1);
+  equal(delivery.results[0].p_provider_id, messageId);
+  const { key, body } = delivery.requests[0];
+  equal(key, `pure-private-support-questionnaire/${purchaseId}`);
+  const message = JSON.parse(body);
+  equal(
+    message.from,
+    "Pure Coaching Website <notifications@pure-coaching.com.au>",
+  );
+  equal(message.to, ["info@pure-coaching.com.au"]);
+  equal(
+    message.subject.startsWith("New Private Support Questionnaire – Other"),
+    true,
+  );
+  equal(/[\r\n]/.test(message.subject), false);
+  for (
+    const expected of [
+      "Questionnaire completed",
+      "Other &lt;img&gt;",
+      "&amp; Family",
+      "Synthetic &lt;b&gt;",
+      "23/12/2026 03:05:06 AEST",
+      purchaseId,
+      "Stripe Sandbox purchase",
+      "securely stored in the purchase record",
+      "#FF5900",
+      "#B7DCF6",
+      "15 Sessions",
+      "Support hours",
+    ]
+  ) equal(message.html.includes(expected), true);
+  equal(message.text.includes(purchaseId), true);
+  for (
+    const excluded of [
+      "private answer",
+      "private consent",
+      "private credential",
+      "Synthetic goal",
+    ]
+  ) {
+    equal(body.includes(excluded), false);
+  }
+});
+
+Deno.test("ambiguous Resend and settlement failures leave submission complete and preserve the recovery payload", async () => {
+  let first = true;
+  const delivery = deliveryFixture(() => {
+    if (first) {
+      first = false;
+      throw new Error("Synthetic disconnect after acceptance");
+    }
+    return Response.json({ id: messageId });
+  }, false);
+  const { post } = fixture("completed", true, true, delivery.fetcher);
+  equal(await (await post(submit)).json(), { state: "completed" });
+  equal(delivery.results[0].p_retryable, true);
+  equal(await delivery.retry(), "not_claimed");
+  delivery.release();
+  equal(await delivery.retry(), "unavailable");
+  equal(delivery.selectors[2].p_purchase_id, purchaseId);
+  equal(delivery.requests[0], delivery.requests[1]);
+  equal(delivery.results[1].p_provider_id, messageId);
+});
+
+Deno.test("questionnaire provider failures never invalidate completion", async () => {
+  for (
+    const [status, retryable] of [[503, true], [429, true], [
+      403,
+      false,
+    ]] as const
+  ) {
+    const delivery = deliveryFixture(() => Response.json(null, { status }));
+    const { post } = fixture("completed", true, true, delivery.fetcher);
+    equal((await post(submit)).status, 200);
+    equal(delivery.results[0].p_retryable, retryable);
+    equal(delivery.results[0].p_provider_id, null);
+  }
+  const delivery = deliveryFixture();
+  equal(
+    (await fixture("conflict", true, true, delivery.fetcher).post(submit))
+      .status,
+    409,
+  );
+  equal(delivery.selectors.length, 0);
 });
