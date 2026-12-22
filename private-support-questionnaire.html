@@ -5,9 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="description" content="Optional getting to know you questionnaire for Pure Coaching Private Support customers.">
     <title>Getting to Know You | Pure Coaching Cairns</title>
-    <link rel="stylesheet" href="style.css?v=private-questionnaire-v2">
+    <link rel="stylesheet" href="style.css?v=private-questionnaire-flow">
     <script src="script.js" defer></script>
-    <script src="private-support-questionnaire.js" defer></script>
+    <script type="module" src="private-support-questionnaire.js"></script>
   </head>
   <body class="page-private-questionnaire">
     <header class="site-header" data-header>
@@ -17,13 +17,13 @@
 
     <main class="private-questionnaire">
       <div class="container private-questionnaire__inner">
-        <header class="private-questionnaire__header">
+        <header class="private-questionnaire__header" data-questionnaire-header>
           <p class="section-eyebrow">Private Support</p>
           <h1>Getting to Know You</h1>
           <p>Completing this questionnaire is optional. Share only what you’re comfortable with so we can personalise the participant’s support. You can skip it for now.</p>
         </header>
 
-        <section class="private-questionnaire__form" data-private-questionnaire aria-label="Optional questionnaire">
+        <section class="private-questionnaire__form" data-private-questionnaire aria-label="Optional questionnaire" hidden>
           <p class="field-help" id="questionnaire-answer-help">Each question is optional and accepts up to 2,000 characters. To send details, answer at least one question and confirm your consent.</p>
 
           <div class="field field--full">
@@ -45,11 +45,27 @@
           </label>
           <p class="private-questionnaire__validation field-help" data-questionnaire-validation role="status" aria-atomic="true"></p>
 
-          <p class="private-questionnaire__notice" id="questionnaire-unavailable">Questionnaire submission is currently unavailable.</p>
+          <p class="private-questionnaire__notice" data-questionnaire-status role="status" aria-atomic="true" hidden></p>
           <div class="private-questionnaire__actions">
-            <button class="button button--primary" type="button" aria-describedby="questionnaire-unavailable" disabled>Send Details</button>
-            <a class="button button--secondary" href="index.html">Skip for now</a>
+            <button class="button button--primary" type="button" data-questionnaire-submit disabled>Send Details</button>
+            <a class="button button--secondary" href="index.html" data-questionnaire-skip>Skip for now</a>
           </div>
+        </section>
+        <section class="private-questionnaire__form" data-questionnaire-access aria-label="Questionnaire access">
+          <p role="status" data-questionnaire-access-message>Open the questionnaire from your payment confirmation in the same tab.</p>
+          <div class="private-questionnaire__actions">
+            <a class="button button--primary" href="index.html">Return to Homepage</a>
+            <a class="button button--secondary" href="contact.html">Contact Us</a>
+          </div>
+        </section>
+
+        <section class="purchase-result__card private-questionnaire__success" data-questionnaire-success aria-labelledby="questionnaire-success-title" hidden>
+          <span class="purchase-result__icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m7 12 3 3 7-7"></path><circle cx="12" cy="12" r="9"></circle></svg></span>
+          <p class="section-eyebrow">Private Support</p>
+          <h1 id="questionnaire-success-title" tabindex="-1">Thank you for sharing!</h1>
+          <p>Your questionnaire has been successfully submitted.</p>
+          <p>Our team will be in touch soon to arrange your support sessions. We look forward to getting to know you.</p>
+          <a class="button button--primary" href="index.html">Return to Homepage</a>
         </section>
       </div>
     </main>

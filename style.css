@@ -8419,6 +8419,12 @@ body.has-modal-open {
   max-width: 820px;
 }
 
+.private-questionnaire__form[hidden] { display: none; }
+
+.private-questionnaire__success {
+  margin-inline: auto;
+}
+
 .private-questionnaire__header {
   max-width: 690px;
 }
