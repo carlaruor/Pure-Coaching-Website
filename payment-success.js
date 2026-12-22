@@ -51,6 +51,7 @@ function initPaymentPage(browser) {
   const heading = root.querySelector('#payment-status-title');
   const message = root.querySelector('[data-payment-message]');
   const retry = root.querySelector('[data-payment-retry]');
+  const announcement = root.querySelector('[data-payment-announcement]');
   const proof = capturePaymentReturn(browser);
   const openQuestionnaire = root.querySelector('[data-open-questionnaire]');
   const questionnaireNote = root.querySelector('#payment-questionnaire-note');
@@ -126,7 +127,8 @@ function initPaymentPage(browser) {
     waiting.hidden = paid;
     confirmed.hidden = !paid;
     retry.hidden = !manual || (status.state !== 'pending' && status.state !== 'error');
-    if (paid) root.querySelector('#payment-success-title').focus();
+    const announcementText = paid ? 'Payment successful! Your payment has been confirmed.' : `${heading.textContent} ${message.textContent}`;
+    if (announcement.textContent !== announcementText) announcement.textContent = announcementText;
   }
 
   async function verify(poll) {

@@ -8253,6 +8253,17 @@ body.has-modal-open {
 .private-booking__payment-note { grid-column: 1 / -1; margin-top: 14px; color: var(--color-muted); font-size: .85rem; text-align: right; }
 .private-booking .button { grid-column: 1 / -1; justify-self: end; width: 150px; min-height: 46px; background: #ff5900; color: #fff; cursor: pointer; }
 .private-booking [data-check-existing-payment] { width: auto; }
+.private-booking .button[type="submit"] {
+  width: fit-content;
+  max-width: 100%;
+  padding: 12px var(--space-lg);
+  font: inherit;
+  font-size: .95rem;
+  font-weight: 700;
+  line-height: 1.25;
+  text-align: center;
+  white-space: normal;
+}
 .private-booking .button:hover { background: #d94d00; }
 .private-booking .button:disabled { border-color: var(--color-border-strong); color: var(--color-muted); background: var(--color-border); cursor: not-allowed; opacity: 1; }
 @media (max-width: 639px) {
@@ -8263,6 +8274,7 @@ body.has-modal-open {
   .private-booking__days .private-booking__choice span { padding-inline: 2px; font-size: .75rem; }
   .private-booking__payment-note { text-align: left; }
   .private-booking .button { justify-self: stretch; width: 100%; }
+  .private-booking .button[type="submit"] { width: 100%; }
 }
 @media (prefers-reduced-motion: reduce) { .private-booking { transition: none; } }
 

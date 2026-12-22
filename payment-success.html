@@ -8,7 +8,7 @@
     <title>Payment Status | Pure Coaching Cairns</title>
     <link rel="stylesheet" href="style.css?v=private-purchase-flow">
     <script src="script.js" defer></script>
-    <script type="module" src="payment-success.js"></script>
+    <script type="module" src="payment-success.js?v=status-announcement"></script>
   </head>
   <body class="page-payment-result">
     <header class="site-header" data-header>
@@ -21,11 +21,12 @@
     </header>
 
     <main class="purchase-result">
+      <p class="sr-only" role="status" aria-atomic="true" data-payment-announcement></p>
       <div class="container purchase-result__inner">
         <section class="purchase-result__card" aria-labelledby="payment-status-title" data-payment-status>
           <span class="purchase-result__icon purchase-result__icon--pending" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 7v5l3 2"></path><circle cx="12" cy="12" r="9"></circle></svg></span>
           <p class="section-eyebrow">Private Support payment</p>
-          <div class="purchase-result__status" role="status" aria-live="polite" aria-atomic="true">
+          <div class="purchase-result__status">
             <h1 id="payment-status-title">Private Support payment status</h1>
             <p data-payment-message>Return from Stripe Checkout in the same browser tab to check your payment.</p>
           </div>
@@ -38,7 +39,7 @@
         <section class="purchase-result__card" aria-labelledby="payment-success-title" data-payment-success hidden>
           <span class="purchase-result__icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m7 12 3 3 7-7"></path><circle cx="12" cy="12" r="9"></circle></svg></span>
           <p class="section-eyebrow">Private Support</p>
-          <h1 id="payment-success-title" tabindex="-1">Payment successful!</h1>
+          <h1 id="payment-success-title">Payment successful!</h1>
           <p>Thank you for choosing Pure Coaching.</p>
           <dl class="purchase-result__summary" aria-label="Purchase summary">
             <div><dt>Package</dt><dd data-payment-package></dd></div>

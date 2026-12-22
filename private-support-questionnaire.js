@@ -10,7 +10,7 @@ const header = document.querySelector('[data-questionnaire-header]');
 const access = document.querySelector('[data-questionnaire-access]');
 const accessMessage = document.querySelector('[data-questionnaire-access-message]');
 const success = document.querySelector('[data-questionnaire-success]');
-const successTitle = document.querySelector('#questionnaire-success-title');
+const announcement = document.querySelector('[data-questionnaire-announcement]');
 const answers = [...questionnaire.querySelectorAll('textarea')];
 const consent = questionnaire.querySelector('[name="consent"]');
 const feedback = questionnaire.querySelector('[data-questionnaire-validation]');
@@ -80,7 +80,7 @@ function showSuccess() {
   access.hidden = true;
   header.hidden = true;
   success.hidden = false;
-  successTitle.focus();
+  announcement.textContent = 'Thank you for sharing! Your questionnaire has been successfully submitted.';
 }
 
 function restoreSession() {
