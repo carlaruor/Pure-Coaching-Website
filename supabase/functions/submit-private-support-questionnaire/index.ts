@@ -145,6 +145,9 @@ type QuestionnaireNotification = {
   attempt: number;
   deadline: string;
   templateVersion: number;
+  personalGoals?: string | null;
+  interests?: string | null;
+  supportPreferences?: string | null;
   purchaserFirstName: string;
   purchaserLastName: string;
   participantFirstName: string | null;
@@ -188,7 +191,7 @@ function questionnaireEmail(purchase: QuestionnaireNotification) {
     "The Private Support questionnaire for this purchase has been completed.";
   const notice = "The responses are securely stored in the purchase record.";
   const sandbox = purchase.livemode ? "" : "Stripe Sandbox purchase";
-  const sections = [
+  const sections: { title: string; rows: string[][]; stacked?: boolean }[] = [
     {
       title: "Participant and purchaser",
       rows: [
@@ -218,14 +221,46 @@ function questionnaireEmail(purchase: QuestionnaireNotification) {
     },
     { title: "Purchase Reference", rows: [["Purchase UUID", purchase.id]] },
   ];
-  const tables = sections.map(({ title, rows }) =>
-    `<h2 style="color:#1D252D;font-size:18px">${title}</h2><table style="width:100%;border-collapse:collapse;background:#f8fbfd;border:1px solid #B7DCF6">${
-      rows.map(([label, value]) =>
-        `<tr><th scope="row" style="padding:10px 12px;text-align:left;border-bottom:1px solid #e7edf1;color:#1D252D;width:34%;font-size:14px">${label}</th><td style="padding:10px 12px;border-bottom:1px solid #e7edf1;color:#020A0A;font-size:14px;white-space:pre-wrap">${
-          escapeHtml(value)
-        }</td></tr>`
-      ).join("")
-    }</table>`
+  if (purchase.templateVersion === 2) {
+    sections.splice(sections.length - 1, 0, {
+      title: "Getting to Know You",
+      stacked: true,
+      rows: [
+        [
+          "Personal goals",
+          purchase.personalGoals?.trim()
+            ? purchase.personalGoals
+            : "Not provided",
+        ],
+        [
+          "Interests and hobbies",
+          purchase.interests?.trim() ? purchase.interests : "Not provided",
+        ],
+        [
+          "Support preferences",
+          purchase.supportPreferences?.trim()
+            ? purchase.supportPreferences
+            : "Not provided",
+        ],
+      ],
+    });
+  }
+  const tables = sections.map(({ title, rows, stacked }) =>
+    stacked
+      ? `<h2 style="color:#1D252D;font-size:18px">${title}</h2><table role="presentation" width="100%" style="width:100%;table-layout:fixed;border-collapse:collapse;background:#f8fbfd;border:1px solid #B7DCF6">${
+        rows.map(([label, value]) =>
+          `<tr><td style="padding:10px 12px;border-bottom:1px solid #e7edf1;color:#020A0A;font-size:14px;overflow-wrap:anywhere;word-break:break-word"><strong style="color:#1D252D">${label}</strong><div style="margin-top:6px;white-space:pre-wrap">${
+            escapeHtml(value).replace(/\r\n?|\n/g, "<br>")
+          }</div></td></tr>`
+        ).join("")
+      }</table>`
+      : `<h2 style="color:#1D252D;font-size:18px">${title}</h2><table style="width:100%;border-collapse:collapse;background:#f8fbfd;border:1px solid #B7DCF6">${
+        rows.map(([label, value]) =>
+          `<tr><th scope="row" style="padding:10px 12px;text-align:left;border-bottom:1px solid #e7edf1;color:#1D252D;width:34%;font-size:14px">${label}</th><td style="padding:10px 12px;border-bottom:1px solid #e7edf1;color:#020A0A;font-size:14px;white-space:pre-wrap">${
+            escapeHtml(value)
+          }</td></tr>`
+        ).join("")
+      }</table>`
   ).join("");
   const html =
     `<!doctype html><html><body style="margin:0;background:#f4f7f9;font-family:Arial,sans-serif;color:#020A0A"><div style="max-width:680px;margin:0 auto;padding:28px 16px"><div style="height:8px;background:#FF5900;border-radius:12px 12px 0 0"></div><div style="background:#fff;padding:28px;border-radius:0 0 12px 12px"><p style="margin:0 0 8px;color:#FF5900;font-size:12px;font-weight:700;letter-spacing:.12em;text-transform:uppercase">Pure Coaching website</p><h1 style="color:#1D252D;font-size:26px">${heading}</h1>${
@@ -235,8 +270,14 @@ function questionnaireEmail(purchase: QuestionnaireNotification) {
     heading,
     sandbox,
     introduction,
-    ...sections.map(({ title, rows }) =>
-      [title, ...rows.map(([label, value]) => `${label}: ${value}`)].join("\n")
+    ...sections.map(({ title, rows, stacked }) =>
+      stacked
+        ? [title, ...rows.map(([label, value]) => `${label}\n${value}`)].join(
+          "\n\n",
+        )
+        : [title, ...rows.map(([label, value]) => `${label}: ${value}`)].join(
+          "\n",
+        )
     ),
     notice,
   ].filter(Boolean).join("\n\n");
@@ -278,11 +319,11 @@ export async function notifyPrivateSupportQuestionnaire(
     };
 
     const purchase: QuestionnaireNotification | null = await rpc(
-      "claim_private_support_questionnaire_notification",
+      "claim_private_support_questionnaire_notification_v2",
       selector,
     );
     if (!purchase) return "not_claimed";
-    if (purchase.templateVersion !== 1) {
+    if (purchase.templateVersion !== 1 && purchase.templateVersion !== 2) {
       return "unavailable";
     }
     // Never call the provider after the claim lease or the conservative retry window.

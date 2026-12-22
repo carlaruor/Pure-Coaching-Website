@@ -153,6 +153,7 @@ const messageId = "532b83c4-8f3b-45b2-b754-718a545a2f79";
 function deliveryFixture(
   provider = () => Response.json({ id: messageId }),
   settle = true,
+  answers: Record<string, unknown> = {},
 ) {
   const claim = {
     id: purchaseId,
@@ -170,6 +171,7 @@ function deliveryFixture(
     answers: "private answer",
     consent: "private consent",
     ownershipCredential: "private credential",
+    ...answers,
   };
   let eligible = true;
   let attempt = 0;
@@ -178,7 +180,7 @@ function deliveryFixture(
   const selectors: Record<string, unknown>[] = [];
   const fetcher: typeof fetch = (input, init) => {
     const url = String(input);
-    if (url.endsWith("/claim_private_support_questionnaire_notification")) {
+    if (url.endsWith("/claim_private_support_questionnaire_notification_v2")) {
       selectors.push(JSON.parse(String(init?.body)));
       if (!eligible) return Promise.resolve(Response.json(null));
       eligible = false;
@@ -308,4 +310,72 @@ Deno.test("questionnaire provider failures never invalidate completion", async (
     409,
   );
   equal(delivery.selectors.length, 0);
+});
+
+Deno.test("template 2 places only escaped answers in mobile-friendly vertical blocks and plain text", async () => {
+  const goal = "<img src=x> & plan\nSecond line";
+  const long = "x".repeat(2000);
+  const delivery = deliveryFixture(undefined, true, {
+    templateVersion: 2,
+    personalGoals: goal,
+    interests: "  ",
+    supportPreferences: long,
+    extraQuestion: "private extra answer",
+  });
+  const { post } = fixture("completed", true, true, delivery.fetcher);
+  equal(await (await post(submit)).json(), { state: "completed" });
+  const { body } = delivery.requests[0];
+  const message = JSON.parse(body);
+  for (
+    const part of [
+      "<strong",
+      "Personal goals</strong>",
+      "&lt;img src=x&gt; &amp; plan<br>Second line",
+      "Interests and hobbies</strong>",
+      "Not provided",
+      long,
+      "overflow-wrap:anywhere",
+    ]
+  ) equal(message.html.includes(part), true);
+  equal(
+    message.html.indexOf("Getting to Know You") <
+      message.html.indexOf("Purchase Reference"),
+    true,
+  );
+  equal(message.text.includes(`Personal goals\n${goal}`), true);
+  equal(message.text.includes("Interests and hobbies\nNot provided"), true);
+  equal(message.text.includes(`Support preferences\n${long}`), true);
+  for (
+    const excluded of [
+      "private answer",
+      "private consent",
+      "private credential",
+      "private extra answer",
+    ]
+  ) {
+    equal(body.includes(excluded), false);
+  }
+  equal(message.html.includes("<img src=x>"), false);
+  delivery.release();
+  equal(await delivery.retry(), "sent");
+  equal(delivery.requests[0], delivery.requests[1]);
+});
+
+Deno.test("template 1 still produces the original questionnaire notification payload", async () => {
+  const delivery = deliveryFixture(undefined, true, {
+    personalGoals: "Do not use in template 1",
+  });
+  equal(await delivery.retry(), "sent");
+  const digest = new Uint8Array(
+    await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(delivery.requests[0].body),
+    ),
+  );
+  const hex = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+  equal(
+    hex,
+    "9b31040dfc8f218a4a99c99c73aa266560ff9da9bd2cb304dc3590813dd17370",
+  );
 });

@@ -543,3 +543,39 @@ assert_result "select questionnaire_email_status || ':' || questionnaire_email_a
   from public.private_support_purchases where id = $questionnaire_purchase and questionnaire_email_sent_at is not null" "sent:2:$provider_id"
 assert_result "$purchase_email_state" "$original_purchase_email"
 echo "Private Support questionnaire notification database tests passed"
+
+# One notification was already claimed by the old sender, one is newly queued.
+assert_result "set role service_role; select test_claim(15, false)->>'outcome'" claimed
+assert_result "set role service_role; select public.finalize_private_support_checkout_draft(
+  opaque_reference, payload_hash, 'cs_test_Participant15', 'https://checkout.stripe.com/synthetic',
+  stripe_request_expires_at) from private.private_support_checkout_drafts
+  where client_request_id = md5('claim15')::uuid" t
+assert_result "set role service_role; $(participant_reconcile 15)" completed
+"${db[@]}" -c "insert into private.private_support_payment_ownership(draft_id, credential_hash)
+  select id, repeat('f', 64) from private.private_support_checkout_drafts
+  where stripe_checkout_session_id in ('cs_test_Participant15', 'cs_test_Participant11')"
+assert_result "set role service_role; select public.issue_private_support_questionnaire_credential(
+  'cs_test_Participant15', repeat('f', 64), repeat('1', 64), false) is not null" t
+assert_result "set role service_role; select public.issue_private_support_questionnaire_credential(
+  'cs_test_Participant11', repeat('f', 64), repeat('2', 64), false) is not null" t
+assert_result "set role service_role; select public.complete_private_support_questionnaire(repeat('1', 64), false, '$answers', true)" completed
+assert_result "set role service_role; select public.complete_private_support_questionnaire(repeat('2', 64), false, '$answers', true)" completed
+assert_result "set role service_role; select public.claim_private_support_questionnaire_notification(false, repeat('1', 64))->>'templateVersion'" 1
+"${db[@]}" -f supabase/migrations/20261222020000_private_support_questionnaire_notification_answers.sql
+assert_result "select has_function_privilege('authenticated', 'public.claim_private_support_questionnaire_notification_v2(boolean,text,uuid,integer)', 'execute')" f
+assert_result "update public.private_support_purchases set questionnaire_email_last_attempt_at = now() - interval '3 minutes'
+  where stripe_checkout_session_id = 'cs_test_Participant15';
+  set role service_role; select public.claim_private_support_questionnaire_notification_v2(false, repeat('1', 64))->>'templateVersion'" 1
+
+claim_answers="select public.claim_private_support_questionnaire_notification_v2(false, repeat('2', 64))"
+template_payload=$("${db[@]}" -c "set role service_role; $claim_answers")
+assert_result "select '$template_payload'::jsonb ->> 'templateVersion'" 2
+assert_result "select '$template_payload'::jsonb ->> 'personalGoals'" Synthetic
+assert_result "select count(*) from jsonb_object_keys('$template_payload'::jsonb) as key
+  where key in ('personalGoals', 'interests', 'supportPreferences')" 3
+assert_result "select '$template_payload'::jsonb ?| array['consent', 'questionnaire_data', 'credential', 'ownershipCredential']" f
+assert_result "update public.private_support_purchases set questionnaire_email_last_attempt_at = now() - interval '3 minutes'
+  where stripe_checkout_session_id = 'cs_test_Participant11';
+  set role service_role; select public.claim_private_support_questionnaire_notification(false, repeat('2', 64)) is null" t
+assert_result "set role service_role; $claim_answers ->>'templateVersion'" 2
+echo "Private Support questionnaire answer template database tests passed"

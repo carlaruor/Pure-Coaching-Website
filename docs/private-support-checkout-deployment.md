@@ -271,8 +271,7 @@ after completion returns a conflict. Unknown, expired or ineligible
 credentials share the same unauthorised response, and responses contain
 no saved answers. If the connection drops, retry the same answers with
 the original credential before expiry. Once expired, an ambiguous outcome
-requires a privileged support check. There is no cross-device recovery or
-questionnaire email flow in this release.
+requires a privileged support check. Cross-device recovery is outside this flow.
 
 ### Questionnaire completion notification
 
@@ -280,15 +279,22 @@ Apply `20261222010000_private_support_questionnaire_notification.sql` after
 `20261222000000_private_support_questionnaire_submission.sql`. The migration
 adds independent `questionnaire_email_*` fields and queues the notification
 in the same transaction that completes the questionnaire. Existing completed
-questionnaires keep a NULL queue timestamp.
+questionnaires keep a NULL queue timestamp. Then apply
+`20261222020000_private_support_questionnaire_notification_answers.sql`.
+The new claim RPC pins template 2 on the first attempt and returns only
+the three answer fields. Earlier attempts keep their pinned template and
+original Resend key. During rollout, the older sender can claim template 1
+and cannot retrieve answers or claim template 2.
 
-After PostgREST exposes the claim and finish RPCs, deploy the updated
+After PostgREST exposes the versioned claim RPC, deploy the updated
 `submit-private-support-questionnaire` using the Dashboard instructions
 above. Reuse the existing `RESEND_API_KEY` authorised for
 `notifications@pure-coaching.com.au`. The recipient is
 `info@pure-coaching.com.au`. No additional secret is needed. In a controlled
 Sandbox check, confirm the message contains the purchase UUID and completion
-time in Brisbane, and compare the UUID with the purchase notification.
+time in Brisbane, and compare the UUID with the purchase notification. For
+a newly claimed template 2 notification, use synthetic answers to check
+line breaks, empty answers and the layout in the receiving mail client.
 
 The questionnaire sender pins its own template version and uses
 `pure-private-support-questionnaire/<purchase-uuid>` for Resend idempotency.
@@ -316,3 +322,22 @@ retry window even after the questionnaire credential expires. Check Resend's
 request and delivery records for ambiguous outcomes. Beyond the window or
 attempt limit, investigate manually and keep the original queue timestamp,
 attempt counter and provider key. There is no scheduled retry worker.
+
+
+#### Privacy implications of emailing answers
+
+Free-text questionnaire answers may contain sensitive participant information.
+Template 2 sends the three answers to Resend and creates a copy in the internal
+mailbox. Mailbox access, forwarding, archives and backups can expose or retain
+that copy independently of the purchase record. Keep access limited to staff
+who need it and cover both the mailbox and provider records in retention,
+deletion and incident-response procedures. The application excludes consent
+metadata, credentials and extra questionnaire fields from the claim and email.
+Use synthetic answers for Sandbox checks and avoid copying mail content into
+diagnostics or support tickets.
+
+Resend states that it stores message content and delivery logs in the United
+States, with retention that depends on the plan. Confirm the account's actual
+retention and access settings and review the existing privacy arrangements for
+this processing before using real participant responses. [Resend data storage
+and retention](https://resend.com/security/gdpr)
