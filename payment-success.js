@@ -1,6 +1,6 @@
-import { capturePaymentReturn, paymentVerificationEndpoint, readPaymentProof } from './private-payment-session.js';
+import { capturePaymentReturn, markPaymentResolved, paymentVerificationEndpoint, readPaymentProof } from './private-payment-session.js';
 
-import { issueQuestionnaireSession, readQuestionnaireSession } from './private-questionnaire-session.js';
+import { issueQuestionnaireSession, openQuestionnaireSession, readQuestionnaireSession } from './private-questionnaire-session.js';
 
 const MAX_POLL_MS = 30_000;
 const BACKOFF_MS = [1000, 2000, 4000, 6000, 8000];
@@ -61,10 +61,10 @@ function initPaymentPage(browser) {
 
   function updateQuestionnaireButton() {
     if (!openQuestionnaire) return;
-    const current = readPaymentProof(browser);
+    const current = proof && readPaymentProof(browser, proof.sessionId);
     const ownsPayment = Boolean(proof && current?.sessionId === proof.sessionId
       && current.ownershipCredential === proof.ownershipCredential);
-    const completed = readQuestionnaireSession(browser)?.completed;
+    const completed = (proof && readQuestionnaireSession(browser, proof.sessionId))?.completed;
     openQuestionnaire.disabled = !paymentConfirmed || !ownsPayment || openingQuestionnaire || completed === true;
     if (completed) questionnaireNote.textContent = 'Your questionnaire has already been submitted.';
     else if (paymentConfirmed && !ownsPayment) questionnaireNote.textContent = 'Questionnaire access is unavailable in this tab.';
@@ -73,19 +73,19 @@ function initPaymentPage(browser) {
   openQuestionnaire?.addEventListener('click', async () => {
     updateQuestionnaireButton();
     if (openQuestionnaire.disabled) return;
-    const existing = readQuestionnaireSession(browser);
-    if (existing?.credential && existing.expiresAt > Date.now()) {
-      browser.location.assign('private-support-questionnaire.html');
-      return;
-    }
+    const existing = readQuestionnaireSession(browser, proof.sessionId);
     openingQuestionnaire = true;
     updateQuestionnaireButton();
     questionnaireNote.textContent = 'Opening your questionnaire…';
     try {
+      if (existing?.credential && existing.expiresAt > Date.now()) {
+        openQuestionnaireSession(browser, proof.sessionId);
+        return;
+      }
       const { status } = await issueQuestionnaireSession(browser, proof);
       if (status === 200) {
         questionnaireNote.textContent = '';
-        browser.location.assign('private-support-questionnaire.html');
+        openQuestionnaireSession(browser, proof.sessionId);
       } else if (status === 429) {
         questionnaireNote.textContent = 'Too many requests. Wait a minute before trying again.';
       } else if (status === 404 || status === 403) {
@@ -114,6 +114,7 @@ function initPaymentPage(browser) {
   function render(status, manual = false) {
     const paid = status.state === 'confirmed';
     paymentConfirmed = paid;
+    if (proof && (paid || status.state === 'unpaid')) markPaymentResolved(browser, proof);
     updateQuestionnaireButton();
     if (paid) {
       confirmed.querySelector('[data-payment-package]').textContent = status.packageName;

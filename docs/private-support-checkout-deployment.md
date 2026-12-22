@@ -165,8 +165,13 @@ An unchanged retry reuses the request UUID and ownership nonce, with a new
 Turnstile token. A network or otherwise uncertain outcome blocks edited
 retries in that page. Once Checkout is prepared, the browser saves only
 its Session ID and ownership credential in the shared tab-scoped key.
-If that proof is present on return to the booking page, the form offers
-a payment status check. Closing or refreshing the page before proof was
+The booking form blocks a new purchase while the current checkout is unresolved.
+Open its payment status in the same tab. After the server confirms a paid or
+terminal unpaid result, use **Start Another Purchase** in the booking form.
+The next request gets a new UUID and nonce. The old proof remains scoped to its
+Stripe session so Back and refresh can still verify that payment, and each
+questionnaire credential or completion marker stays bound to its own purchase.
+Closing or refreshing the page before proof was
 saved can lose the retry identity. If an earlier payment may have succeeded,
 check its status with support before starting over.
 

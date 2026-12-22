@@ -18,9 +18,50 @@ function validProof(sessionId, ownershipCredential) {
     && typeof ownershipCredential === 'string' && proofPattern.test(ownershipCredential);
 }
 
+function readStoredProof(storage, key) {
+  const proof = JSON.parse(storage.getItem(key) || 'null');
+  return proof && validProof(proof.sessionId, proof.ownershipCredential) ? proof : null;
+}
+
+function archivedProofKey(sessionId) {
+  return `${storageKey}:${sessionId}`;
+}
+
 export function storePaymentProof({ sessionId, ownershipCredential }, storage) {
   if (!validProof(sessionId, ownershipCredential)) throw new Error('Checkout proof unavailable');
+  const active = readStoredProof(storage, storageKey);
+  if (active && active.sessionId !== sessionId) throw new Error('An existing checkout needs review');
   storage.setItem(storageKey, JSON.stringify({ sessionId, ownershipCredential }));
+}
+
+export function markPaymentResolved(browser, proof) {
+  try {
+    const storage = browser.sessionStorage;
+    const active = readStoredProof(storage, storageKey);
+    if (active?.sessionId === proof.sessionId && active.ownershipCredential === proof.ownershipCredential) {
+      storage.setItem(storageKey, JSON.stringify({ ...active, resolved: true }));
+    }
+  } catch {
+    // If storage is unavailable, keep checkout blocked rather than assume it resolved.
+  }
+}
+
+export function isActivePaymentResolved(browser) {
+  try {
+    return readStoredProof(browser.sessionStorage, storageKey)?.resolved === true;
+  } catch {
+    return false;
+  }
+}
+
+export function releaseResolvedPayment(browser, sessionId) {
+  const storage = browser.sessionStorage;
+  const active = readStoredProof(storage, storageKey);
+  if (active?.sessionId !== sessionId || active.resolved !== true) return false;
+  // Keep the proof available to the previous return page on refresh and Back.
+  storage.setItem(archivedProofKey(sessionId), JSON.stringify(active));
+  storage.removeItem(storageKey);
+  return true;
 }
 
 // The checkout caller keeps the same identity and booking data when retrying.
@@ -33,6 +74,9 @@ export function storePaymentProof({ sessionId, ownershipCredential }, storage) {
 export async function createOwnedCheckout(payload, { testerToken, mode, browser = window } = {}) {
   if (typeof payload.ownershipNonce !== 'string' || !proofPattern.test(payload.ownershipNonce)) {
     throw new Error('Checkout ownership nonce unavailable');
+  }
+  if (readStoredProof(browser.sessionStorage, storageKey)) {
+    throw new Error('An existing checkout needs review');
   }
   const headers = { 'Content-Type': 'application/json' };
   if (testerToken) headers['X-Private-Checkout-Token'] = testerToken;
@@ -60,10 +104,13 @@ export async function createOwnedCheckout(payload, { testerToken, mode, browser 
   return redirect.href;
 }
 
-export function readPaymentProof(browser) {
+export function readPaymentProof(browser, sessionId) {
   try {
-    const proof = JSON.parse(browser.sessionStorage.getItem(storageKey) || 'null');
-    return proof && validProof(proof.sessionId, proof.ownershipCredential)
+    const storage = browser.sessionStorage;
+    const active = readStoredProof(storage, storageKey);
+    const proof = sessionId && active?.sessionId !== sessionId
+      ? readStoredProof(storage, archivedProofKey(sessionId)) : active;
+    return proof && (!sessionId || proof.sessionId === sessionId)
       ? { sessionId: proof.sessionId, ownershipCredential: proof.ownershipCredential } : null;
   } catch {
     return null;
@@ -82,6 +129,6 @@ export function capturePaymentReturn(browser) {
       ? { paymentSession: sessionId } : {};
     browser.history.replaceState(state, '', url.pathname + url.search + url.hash);
   }
-  const proof = readPaymentProof(browser);
-  return proof?.sessionId === sessionId ? proof : null;
+  return typeof sessionId === 'string' && sessionPattern.test(sessionId)
+    ? readPaymentProof(browser, sessionId) : null;
 }

@@ -2,10 +2,20 @@ import { createVerificationHandler } from "./index.ts";
 import {
   capturePaymentReturn,
   createOwnedCheckout,
+  markPaymentResolved,
   newCheckoutIdentity,
+  readPaymentProof,
+  releaseResolvedPayment,
   storePaymentProof,
 } from "../../../private-payment-session.js";
 import { pollPaymentStatus } from "../../../payment-success.js";
+import {
+  captureQuestionnaireSessionId,
+  clearQuestionnaireSession,
+  issueQuestionnaireSession,
+  readQuestionnaireSession,
+  rememberQuestionnaireCompletion,
+} from "../../../private-questionnaire-session.js";
 
 const origin = "https://example.test";
 const sessionId = "cs_test_Synthetic";
@@ -183,6 +193,7 @@ Deno.test("checkout handoff stores ownership before returning the Stripe URL", a
       );
     },
     sessionStorage: {
+      getItem: () => null,
       setItem: (_key: string, value: string) => stored = JSON.parse(value),
     },
   };
@@ -209,7 +220,7 @@ Deno.test("ownership handoff accepts live g/pay links and rejects wrong mode or 
         sessionId: responseSession,
         ownershipCredential,
       })),
-    sessionStorage: { setItem: () => stored++ },
+    sessionStorage: { getItem: () => null, setItem: () => stored++ },
   };
   const browser = mock as unknown as NonNullable<
     Parameters<typeof createOwnedCheckout>[1]
@@ -232,4 +243,125 @@ Deno.test("ownership handoff accepts live g/pay links and rejects wrong mode or 
     equal(rejected, true);
   }
   equal(stored, 1);
+});
+
+Deno.test("consecutive same-tab purchases isolate checkout and questionnaire history", async () => {
+  const storage = new Map<string, string>();
+  const calls: Record<string, unknown>[] = [];
+  const first = {
+    sessionId: "cs_test_First",
+    ownershipCredential: "a".repeat(64),
+  };
+  const second = {
+    sessionId: "cs_test_Second",
+    ownershipCredential: "b".repeat(64),
+  };
+  let next = first;
+  let fail = true;
+  const mock = {
+    sessionStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        storage.set(key, value);
+      },
+      removeItem: (key: string) => {
+        storage.delete(key);
+      },
+    },
+    location: { href: "https://example.test/payment-success.html" },
+    history: {
+      state: null as Record<string, unknown> | null,
+      replaceState(
+        state: Record<string, unknown>,
+        _title: string,
+        path?: string,
+      ) {
+        this.state = state;
+        if (path) mock.location.href = new URL(path, origin).href;
+      },
+    },
+    fetch: (url: URL | string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      if (String(url).endsWith("submit-private-support-questionnaire")) {
+        return Promise.resolve(Response.json({
+          state: "issued",
+          questionnaireCredential: body.sessionId === first.sessionId
+            ? "c".repeat(64)
+            : "d".repeat(64),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        }));
+      }
+      calls.push(body);
+      if (fail) {
+        fail = false;
+        return Promise.reject(new Error("Synthetic timeout"));
+      }
+      return Promise.resolve(Response.json({
+        ok: true,
+        ...next,
+        checkoutUrl: `https://checkout.stripe.com/g/pay/${next.sessionId}`,
+      }));
+    },
+  };
+  const browser = mock as unknown as NonNullable<
+    Parameters<typeof createOwnedCheckout>[1]
+  >["browser"];
+  const one = {
+    ...newCheckoutIdentity(),
+    packageKey: "5-sessions",
+    purchaserIsParticipant: true,
+  };
+  await createOwnedCheckout(one, { browser, mode: "test" }).catch(() =>
+    undefined
+  );
+  await createOwnedCheckout(one, { browser, mode: "test" });
+  equal(calls[0], calls[1]);
+  equal(releaseResolvedPayment(browser, first.sessionId), false);
+  await createOwnedCheckout({ ...newCheckoutIdentity() }, {
+    browser,
+    mode: "test",
+  }).catch(() => undefined);
+  equal(calls.length, 2);
+
+  // Complete only the first questionnaire, then explicitly release its paid checkout.
+  markPaymentResolved(browser, first);
+  equal((await issueQuestionnaireSession(browser, first)).status, 200);
+  rememberQuestionnaireCompletion(browser, first.sessionId);
+  equal(releaseResolvedPayment(browser, first.sessionId), true);
+  equal(readPaymentProof(browser), null);
+  equal(readPaymentProof(browser, first.sessionId), first);
+
+  next = second;
+  const two = {
+    ...newCheckoutIdentity(),
+    packageKey: "15-sessions",
+    purchaserIsParticipant: false,
+    participantFirstName: "Synthetic",
+    participantLastName: "Participant",
+  };
+  await createOwnedCheckout(two, { browser, mode: "test" });
+  equal(calls[2], two);
+  equal(one.clientRequestId === two.clientRequestId, false);
+  equal(one.ownershipNonce === two.ownershipNonce, false);
+  equal(readQuestionnaireSession(browser, second.sessionId), null);
+  mock.location.href =
+    `https://example.test/payment-success.html?session_id=${second.sessionId}`;
+  equal(capturePaymentReturn(browser), second);
+  equal(capturePaymentReturn(browser), second);
+
+  markPaymentResolved(browser, second);
+  equal((await issueQuestionnaireSession(browser, second)).status, 200);
+  mock.history.state = { questionnaireSession: second.sessionId };
+  equal(captureQuestionnaireSessionId(browser), second.sessionId);
+  clearQuestionnaireSession(browser, second.sessionId);
+  equal(readQuestionnaireSession(browser, second.sessionId), null);
+  equal(readQuestionnaireSession(browser, first.sessionId), {
+    sessionId: first.sessionId,
+    completed: true,
+  });
+
+  mock.history.state = { paymentSession: first.sessionId };
+  equal(capturePaymentReturn(browser), first);
+  equal(readPaymentProof(browser), second);
+  equal(releaseResolvedPayment(browser, first.sessionId), false);
 });

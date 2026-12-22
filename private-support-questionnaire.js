@@ -1,4 +1,5 @@
 import {
+  captureQuestionnaireSessionId,
   clearQuestionnaireSession,
   readQuestionnaireSession,
   rememberQuestionnaireCompletion,
@@ -18,6 +19,7 @@ const statusMessage = questionnaire.querySelector('[data-questionnaire-status]')
 const send = questionnaire.querySelector('[data-questionnaire-submit]');
 const skip = questionnaire.querySelector('[data-questionnaire-skip]');
 
+const sessionId = captureQuestionnaireSessionId(globalThis);
 let session;
 let pendingAnswers;
 let submitting = false;
@@ -52,7 +54,7 @@ function updateValidation(showFeedback = false) {
 
 function forgetCredential() {
   try {
-    clearQuestionnaireSession(globalThis);
+    clearQuestionnaireSession(globalThis, sessionId);
   } catch {
     // The endpoint still enforces the credential expiry and completion state.
   }
@@ -84,7 +86,7 @@ function showSuccess() {
 }
 
 function restoreSession() {
-  session = readQuestionnaireSession(globalThis);
+  session = sessionId ? readQuestionnaireSession(globalThis, sessionId) : null;
   if (session?.completed) {
     showSuccess();
   } else if (!session) {
@@ -118,7 +120,7 @@ send.addEventListener('click', async () => {
     restoreSession();
     return;
   }
-  const current = readQuestionnaireSession(globalThis);
+  const current = sessionId ? readQuestionnaireSession(globalThis, sessionId) : null;
   if (current?.credential !== session.credential) {
     restoreSession();
     return;

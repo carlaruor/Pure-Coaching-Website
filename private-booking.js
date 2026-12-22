@@ -1,4 +1,4 @@
-import { createOwnedCheckout, newCheckoutIdentity, readPaymentProof } from './private-payment-session.js';
+import { createOwnedCheckout, isActivePaymentResolved, newCheckoutIdentity, readPaymentProof, releaseResolvedPayment } from './private-payment-session.js';
 
 const config = globalThis.PURE_FORM_SUBMISSION_CONFIG;
 const checkoutEnabled = config?.privateSupportCheckoutEnabled === true
@@ -71,6 +71,7 @@ const checkoutEnabled = config?.privateSupportCheckoutEnabled === true
         <div class="private-booking__security" data-booking-turnstile hidden></div>
         <p class="private-booking__storage-error" role="alert"></p>
         <p class="private-booking__payment-note" id="private-payment-status" role="status"></p>
+        <button class="button button--secondary" type="button" data-start-new-purchase hidden>Start Another Purchase</button>
         <button class="button button--primary" type="button" data-check-existing-payment hidden>Check Payment Status</button>
         <button class="button button--primary" type="submit" aria-describedby="private-payment-status" disabled>Proceed to Payment</button>
       </form>
@@ -81,6 +82,7 @@ const checkoutEnabled = config?.privateSupportCheckoutEnabled === true
   const error = form.querySelector('.private-booking__storage-error');
   const daysError = form.querySelector('#booking-days-error');
   const paymentStatusButton = form.querySelector('[data-check-existing-payment]');
+  const newPurchaseButton = form.querySelector('[data-start-new-purchase]');
   const participantDetails = form.querySelector('[data-participant-details]');
   const participantFields = [...participantDetails.querySelectorAll('input')];
   const widget = form.querySelector('[data-booking-turnstile]');
@@ -94,13 +96,32 @@ const checkoutEnabled = config?.privateSupportCheckoutEnabled === true
   function updatePaymentControls() {
     paymentButton.disabled = !checkoutEnabled || !turnstileToken || submitting || Boolean(existingProof);
     paymentStatusButton.hidden = !existingProof;
+    newPurchaseButton.hidden = !checkoutEnabled || !existingProof || !isActivePaymentResolved(globalThis);
     paymentButton.hidden = Boolean(existingProof);
   }
 
   function refreshExistingPayment() {
+    const previousProof = existingProof;
     existingProof = readPaymentProof(globalThis);
+    if (previousProof && !existingProof) {
+      attempt = undefined;
+      turnstileToken = '';
+      form.reset();
+      updateParticipantFields();
+      error.textContent = '';
+      daysError.textContent = '';
+      status.textContent = 'Enter the details for your new purchase.';
+      if (checkoutEnabled && widgetId !== null) {
+        widget.hidden = false;
+        globalThis.turnstile.reset(widgetId);
+      } else if (checkoutEnabled && panel.classList.contains('is-open')) {
+        void ensureTurnstile();
+      }
+    }
     if (existingProof) {
-      status.textContent = 'This tab already has a checkout. Check its payment status before continuing.';
+      status.textContent = isActivePaymentResolved(globalThis)
+        ? 'You can view your previous payment status or start another purchase.'
+        : 'This tab already has a checkout. Check its payment status before continuing.';
       widget.hidden = true;
     } else if (!checkoutEnabled) {
       status.textContent = 'Online payment is currently unavailable.';
@@ -112,6 +133,17 @@ const checkoutEnabled = config?.privateSupportCheckoutEnabled === true
     if (!existingProof) return;
     history.pushState({ paymentSession: existingProof.sessionId }, '', 'payment-success.html');
     location.reload();
+  });
+
+  newPurchaseButton.addEventListener('click', () => {
+    if (newPurchaseButton.hidden || submitting || !existingProof) return;
+    try {
+      if (!releaseResolvedPayment(globalThis, existingProof.sessionId)) return;
+      refreshExistingPayment();
+      form.elements.firstName.focus();
+    } catch {
+      error.textContent = 'We couldn’t start another purchase in this tab. Check your existing payment status or contact us.';
+    }
   });
 
   function updateParticipantFields() {
