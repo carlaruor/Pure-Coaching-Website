@@ -222,3 +222,54 @@ Keep the public booking flag disabled throughout the controlled Sandbox procedur
 - Stripe API v1 caches the first result for an idempotency key, including some `500` responses. Identical retries prevent duplicates but might not recover a cached provider error. After the bounded retry count, an authorised operator must reconcile the opaque reference in Stripe before permitting a new checkout; the future webhook should automate this recovery path.
 - `STRIPE_API_VERSION` is pinned to `2026-11-18.endive`, the current Stripe API version verified during this review. The future webhook endpoint should use a compatible pinned version, and the pin must be reviewed before production deployment.
 - Supabase currently injects `SUPABASE_SECRET_KEYS` as a JSON dictionary and the function correctly reads its `default` value. Do not create a custom secret with a `SUPABASE_` prefix; that namespace is platform-reserved.
+
+## Optional questionnaire backend
+
+With public checkout disabled, apply
+`20261222000000_private_support_questionnaire_submission.sql` after
+`20261213010000_private_support_payment_confirmation.sql` and the preceding
+migrations in the project's migration history. Check the migration dry run
+and wait for PostgREST to expose the two service-role-only RPCs before deploying.
+
+1. Set `PRIVATE_QUESTIONNAIRE_ISSUANCE_SECRET` to a separate, randomly generated
+   32-byte secret encoded as 64 lowercase hex characters. Reuse the project's
+   `ALLOWED_ORIGINS`, `STRIPE_CHECKOUT_ENVIRONMENT`, and `RATE_LIMIT_SALT`.
+   Supabase supplies `SUPABASE_URL` and `SUPABASE_SECRET_KEYS`. Keep the
+   secret stable during existing issuance windows. Rotating it prevents
+   reissuing prior credentials, while previously issued credentials can
+   still be used until expiry.
+2. In the target Supabase Dashboard, use **Edge Functions → Deploy a new
+   function → Via Editor** and name it `submit-private-support-questionnaire`.
+   Paste its standalone `index.ts` and turn off gateway JWT verification in
+   the function's details. The endpoint verifies payment ownership and
+   questionnaire credentials itself. This deployment leaves the questionnaire
+   entry point and payment confirmation button disabled.
+3. In a controlled Sandbox check, use an existing verified synthetic paid
+   purchase with an unexpired ownership credential. Send JSON POST requests
+   from an allowlisted origin. Keep credentials out of URLs, logs and shell
+   history. Test expiry, changed-answer retries and duplicate completion.
+
+Issue with `{action: "issue", sessionId, ownershipCredential}`. The response
+contains the questionnaire credential and its fixed expiry. One credential
+can be issued per purchase. Its lifetime is capped at 24 hours and at the
+remaining payment ownership lifetime. Repeating a valid issuance returns
+the same credential and expiry. An expired credential cannot be renewed
+through this endpoint.
+
+Submit with `{action: "submit", questionnaireCredential, consent: true, answers}`.
+The answer object accepts only `personalGoals`, `interests`, and
+`supportPreferences`. The endpoint trims answers, requires at least one
+non-blank answer and enforces the 2,000-character field limit. The purchase
+records consent wording version `2026-12-22.v1`, corresponding to “I confirm
+that I am authorised to provide this information and have read the Privacy
+Policy.” The database sets the consent timestamp and saves the answers
+when it consumes the credential.
+
+A first successful submission and an identical normalised retry return
+`200 {"state":"completed"}` while the credential is valid. A changed payload
+after completion returns a conflict. Unknown, expired or ineligible
+credentials share the same unauthorised response, and responses contain
+no saved answers. If the connection drops, retry the same answers with
+the original credential before expiry. Once expired, an ambiguous outcome
+requires a privileged support check. There is no cross-device recovery or
+questionnaire email flow in this release.

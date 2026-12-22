@@ -13,3 +13,6 @@ verify_jwt = false
 
 [functions.verify-private-support-payment]
 verify_jwt = false
+
+[functions.submit-private-support-questionnaire]
+verify_jwt = false

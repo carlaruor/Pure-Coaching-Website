@@ -415,3 +415,83 @@ assert_result "$age_notification where stripe_checkout_session_id = 'cs_test_Par
   set role service_role; select public.claim_private_support_purchase_notification(false, 'cs_test_Participant12') is null" t
 assert_result "set role service_role; select public.claim_private_support_purchase_notification_v2(false, 'cs_test_Participant12')->>'templateVersion'" 2
 echo "Purchase notification template compatibility tests passed"
+
+"${db[@]}" -f supabase/migrations/20261222000000_private_support_questionnaire_submission.sql
+assert_result "select relrowsecurity from pg_class where oid = 'private.private_support_questionnaire_credentials'::regclass" t
+assert_result "select has_table_privilege('anon', 'private.private_support_questionnaire_credentials', 'select')" f
+assert_result "select has_function_privilege('authenticated', 'public.issue_private_support_questionnaire_credential(text,text,text,boolean)', 'execute')" f
+assert_result "select has_function_privilege('anon', 'public.complete_private_support_questionnaire(text,boolean,jsonb,boolean)', 'execute')" f
+"${db[@]}" <<'SQL'
+insert into private.private_support_payment_ownership(draft_id, credential_hash, expires_at)
+select id, repeat('a', 64),
+  case stripe_checkout_session_id when 'cs_test_Participant12' then now() + interval '48 hours'
+    else now() + interval '2 hours' end
+from private.private_support_checkout_drafts
+where stripe_checkout_session_id in ('cs_test_Participant12', 'cs_test_Participant13');
+SQL
+issue="select public.issue_private_support_questionnaire_credential('cs_test_Participant12', repeat(chr(97), 64), repeat('b', 64), false)"
+assert_result "set role service_role; $issue is not null" t
+assert_result "set role service_role; $issue = (select expires_at from private.private_support_questionnaire_credentials)" t
+wrong_owner=${issue/97/120}
+assert_result "set role service_role; $wrong_owner is null" t
+assert_result "set role service_role; ${issue/false/true} is null" t
+assert_result "select expires_at = issued_at + interval '24 hours' from private.private_support_questionnaire_credentials" t
+issue_short="select public.issue_private_support_questionnaire_credential('cs_test_Participant13', repeat('a', 64), repeat('c', 64), false)"
+assert_result "set role service_role; $issue_short is not null" t
+assert_result "select credential.expires_at = ownership.expires_at
+  from private.private_support_questionnaire_credentials credential
+  join private.private_support_payment_ownership ownership using (draft_id)
+  where credential.credential_hash = repeat('c', 64)" t
+
+answers='{"personalGoals":"Synthetic","interests":"","supportPreferences":""}'
+submit_questionnaire="select public.complete_private_support_questionnaire(repeat('b', 64), false, '$answers', true)"
+assert_result "set role service_role; ${submit_questionnaire/false/true}" unauthorised
+assert_result "set role service_role; ${submit_questionnaire/%true)/false)}" invalid
+assert_result "set role service_role; ${submit_questionnaire/Synthetic/  }" invalid
+assert_result "set role service_role; select public.complete_private_support_questionnaire(
+  repeat('b', 64), false, jsonb_build_object('personalGoals', repeat('x', 2001), 'interests', '', 'supportPreferences', ''), true)" invalid
+
+# Hold the first completion transaction open while a changed submission waits.
+"${db[@]}" -c "begin; set role service_role; $submit_questionnaire; select pg_sleep(1); commit" >"$cluster/questionnaire-first" &
+questionnaire_pid=$!
+# Wait for the completion session to reach its in-transaction sleep.
+for attempt in {1..50}; do
+  if [[ $("${db[@]}" -c "select count(*) from pg_stat_activity where wait_event = 'PgSleep' and query like '%complete_private_support_questionnaire%'") == 1 ]]; then
+    break
+  fi
+  sleep .02
+done
+assert_result "set role service_role; ${submit_questionnaire/Synthetic/Changed}" conflict
+wait "$questionnaire_pid"
+grep -q '^completed$' "$cluster/questionnaire-first"
+assert_result "set role service_role; $submit_questionnaire" completed
+assert_result "set role service_role; $issue is null" t
+assert_result "select questionnaire_data ->> 'personalGoals' from public.private_support_purchases where stripe_checkout_session_id = 'cs_test_Participant12'" Synthetic
+assert_result "select questionnaire_data #>> '{consent,version}' from public.private_support_purchases where stripe_checkout_session_id = 'cs_test_Participant12'" 2026-12-22.v1
+assert_result "select count(*) from public.private_support_purchases p
+  join private.private_support_questionnaire_credentials q on p.id = q.purchase_id
+  where p.questionnaire_completed_at = q.consumed_at
+    and p.questionnaire_completed_at = (p.questionnaire_data #>> '{consent,acceptedAt}')::timestamptz
+    and p.questionnaire_data #>> '{consent,accepted}' = 'true'" 1
+
+submit_short="select public.complete_private_support_questionnaire(repeat('c', 64), false, '$answers', true)"
+assert_result "update public.private_support_purchases set payment_status = 'refunded' where stripe_checkout_session_id = 'cs_test_Participant13';
+  set role service_role; $submit_short" unauthorised
+assert_result "set role service_role; $issue_short is null" t
+"${db[@]}" -c "update public.private_support_purchases set payment_status = 'paid' where stripe_checkout_session_id = 'cs_test_Participant13';
+  create trigger test_questionnaire_rollback before update on public.private_support_purchases
+  for each row when (new.stripe_checkout_session_id = 'cs_test_Participant13')
+  execute function private.test_checkout_update_failure()"
+if "${db[@]}" -c "set role service_role; $submit_short" >"$cluster/questionnaire-rollback" 2>&1; then
+  echo "Expected questionnaire completion rollback" >&2
+  exit 1
+fi
+grep -q 'Synthetic draft update failure' "$cluster/questionnaire-rollback"
+assert_result "select consumed_at is null from private.private_support_questionnaire_credentials where credential_hash = repeat('c', 64)" t
+assert_result "select questionnaire_data is null from public.private_support_purchases where stripe_checkout_session_id = 'cs_test_Participant13'" t
+assert_result "drop trigger test_questionnaire_rollback on public.private_support_purchases;
+  update private.private_support_questionnaire_credentials set issued_at = now() - interval '2 hours', expires_at = now() - interval '1 hour'
+    where credential_hash = repeat('c', 64);
+  set role service_role; $submit_short" unauthorised
+assert_result "set role service_role; $issue_short is null" t
+echo "Private Support questionnaire database tests passed"
